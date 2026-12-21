@@ -26,9 +26,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'VS compilation failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E PS /Fo build-lab/fc27-ps.cso build-lab/fc27-runtime.hlsl
           if ($LASTEXITCODE -ne 0) { throw 'PS compilation failed' }
+          $src = Get-Content fc27-enhanced/lab.cpp -Raw
+          $cs = [regex]::Match($src, '(?s)R"CS\((.*?)\)CS"')
+          if (!$cs.Success) { throw 'Missing lens shader' }
+          Set-Content build-lab/lens.hlsl $cs.Groups[1].Value -Encoding ascii
+          & $fxc.FullName /nologo /T cs_5_1 /E main /Fo build-lab/lens.cso build-lab/lens.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'Lens shader failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v0.19-Native-Scene-Probe
+          name: FC27-Enhanced-v0.21-Native-Compute
           path: |
             build-lab/Release/*.addon64
           if-no-files-found: error
