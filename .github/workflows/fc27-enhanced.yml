@@ -28,7 +28,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'PS compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v0.12-Experimental
+          name: FC27-Enhanced-v0.19-Native-Scene-Probe
           path: |
             build-lab/Release/*.addon64
           if-no-files-found: error

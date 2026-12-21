@@ -292,7 +292,7 @@ static bool beforeDraw=false;
 // v0.19: tightly gated, opt-in native draw-site probe. Never touches the final backbuffer.
 static std::atomic<bool> sceneProbe{false};
 static std::atomic<unsigned> sceneProbeStage{0}; // 0: source scene composite, 1: late FP16 scene candidate
-static unsigned sceneProbeMatched=0,sceneProbeInjected=0,sceneProbePassSkipped=0,sceneProbeFormatSkipped=0,sceneProbeLastEpoch=~0u;
+static std::atomic<unsigned> sceneProbeMatched{0},sceneProbeInjected{0},sceneProbePassSkipped{0},sceneProbeFormatSkipped{0},sceneProbeLastEpoch=~0u;
 static uint64_t selection=0,lastHash=0;
 static void release(Slot& s){if(!s.dev)return;if(s.srv.handle)s.dev->destroy_resource_view(s.srv);if(s.snapshot.handle)s.dev->destroy_resource(s.snapshot);s=Slot{};}
 static bool supported(format f){return f==format::r10g10b10a2_unorm||f==format::r8g8b8a8_unorm||f==format::b8g8r8a8_unorm||f==format::r16g16b16a16_float||f==format::r11g11b10_float;}
