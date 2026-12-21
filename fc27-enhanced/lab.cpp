@@ -475,7 +475,7 @@ struct GraphicsSettings{
  float hdr=0,pad0=.65f,pad1=.75f,pad2=1.5f;
  float hud=2,topZone=.15f,bottomZone=.14f,fade=.04f;
  float side=.35f,radar=.12f,radarHeight=.20f,preview=0;
- float hudDiff=.008f,sharpSuppression=0,spare2=0,spare3=0;
+ float hudDiff=.008f,sharpSuppression=0,edgeBlurPx=0,spare3=0;
 };
 static_assert(sizeof(GraphicsSettings)==28*sizeof(float),"HLSL constant layout");
 static GraphicsSettings settings;
@@ -487,7 +487,7 @@ cbuffer Settings:register(b0){
  float hdr,pad0,pad1,pad2;
  float hud,topZone,bottomZone,fade;
  float side,radar,radarHeight,preview;
- float hudDiff,sharpSuppression,spare2,spare3;
+ float hudDiff,sharpSuppression,edgeBlurPx,spare3;
 };
 Texture2D<float4> Scene:register(t0);
 Texture2D<float4> PreHUD:register(t1);
@@ -530,6 +530,11 @@ float4 PS(float4 pos:SV_Position):SV_Target{
  float w=lerp(t,t*t*(3-2*t),pad1);
  float2 off=normalize(radial)*px*min(pad2,ca*1.5*w);
  col.r=filtered(uv+off).r;col.b=filtered(uv-off).b;}}
+ if(edgeBlurPx>0){
+ float2 dir=radial*float2(width,height);
+ float2 edgeOffset=dir/max(length(dir),.001)*px*edgeBlurPx*smoothstep(.30,.70,length(radial));
+ col=lerp(col,(filtered(uv+edgeOffset).rgb+filtered(uv-edgeOffset).rgb)*.5,.35*smoothstep(.30,.70,length(radial)));
+ }
  if(sharpSuppression>0){
  float3 Yw=float3(.2126,.7152,.0722);
  float2 dx=float2(px.x,0),dy=float2(0,px.y);
@@ -580,7 +585,7 @@ static bool create_native(Native&x,device*d,format fmt,const resource_desc&desc)
 static void release_native(Native&x){if(!x.d)return;if(x.srv.handle)x.d->destroy_resource_view(x.srv);if(x.copy.handle)x.d->destroy_resource(x.copy);if(x.pipe.handle)x.d->destroy_pipeline(x.pipe);if(x.layout.handle)x.d->destroy_pipeline_layout(x.layout);}
 
 
-static bool neutral(const GraphicsSettings&s){return !(s.preview>.5f&&s.hud>.5f)&&s.bloom==0&&s.ca==0&&s.vignette==0&&s.exposure==0&&s.contrast==1&&s.saturation==1&&s.temperature==0&&s.sharpSuppression==0&&s.lighting==1;}
+static bool neutral(const GraphicsSettings&s){return !(s.preview>.5f&&s.hud>.5f)&&s.bloom==0&&s.ca==0&&s.vignette==0&&s.exposure==0&&s.contrast==1&&s.saturation==1&&s.temperature==0&&s.edgeBlurPx==0&&s.sharpSuppression==0&&s.lighting==1;}
 static void apply_color(effect_runtime*r,command_list*c,resource_view rtv,resource_usage target_state){
  if(!r||!c)return;auto*d=r->get_device();if(d->get_api()!=device_api::d3d12)return;
  if(!enabled){native_status="Disabled";return;}
@@ -650,7 +655,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.13a HUD Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.13b HUD Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -713,6 +718,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::SliderFloat("CA protected center",&settings.pad0,0,1);
  ImGui::SliderFloat("CA smooth falloff",&settings.pad1,0,1);
  ImGui::SliderFloat("CA cap (pixels)",&settings.pad2,0,5);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
+ ImGui::SliderFloat("Radial blur (corner px)",&settings.edgeBlurPx,0.f,4.f);
  ImGui::SliderFloat("Sharpening suppression (EXP)",&settings.sharpSuppression,0.f,1.f,"%.2f");
  ImGui::TextWrapped("Post-process only. Zero disables. Turn HUD preview off to compare.");
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Display lighting",&settings.lighting,0,2);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);
@@ -721,7 +727,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.13a HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.13b HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
