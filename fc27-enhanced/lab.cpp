@@ -289,6 +289,10 @@ static std::vector<uint64_t> candidates;
 static std::atomic<unsigned> budget{0};
 static unsigned epoch=0,recordedCount=0,submittedCount=0,renderPassReject=0;
 static bool beforeDraw=false;
+// v0.19: tightly gated, opt-in native draw-site probe. Never touches the final backbuffer.
+static std::atomic<bool> sceneProbe{false};
+static std::atomic<unsigned> sceneProbeStage{0}; // 0: source scene composite, 1: late FP16 scene candidate
+static unsigned sceneProbeMatched=0,sceneProbeInjected=0,sceneProbePassSkipped=0,sceneProbeFormatSkipped=0,sceneProbeLastEpoch=~0u;
 static uint64_t selection=0,lastHash=0;
 static void release(Slot& s){if(!s.dev)return;if(s.srv.handle)s.dev->destroy_resource_view(s.srv);if(s.snapshot.handle)s.dev->destroy_resource(s.snapshot);s=Slot{};}
 static bool supported(format f){return f==format::r10g10b10a2_unorm||f==format::r8g8b8a8_unorm||f==format::b8g8r8a8_unorm||f==format::r16g16b16a16_float||f==format::r11g11b10_float;}
@@ -361,6 +365,43 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  if(!l.ps||!l.rt.handle)return false;
  auto* d=c->get_device();if(d->get_api()!=device_api::d3d12)return false;
  auto back=d->get_resource_from_view(l.rt);unsigned m=mark.load();
+ // Inject a diagnostic clear AFTER the exact native scene draw and BEFORE later game draws.
+ // Do not replace a pipeline, bind another root signature, or call anything on Present.
+ // One injection per frame; disable by default. Fail closed inside render passes.
+ if(sceneProbe.load()&&back.handle){
+  const unsigned stage=sceneProbeStage.load();
+  const bool selected=stage==0?l.ps==0x05e9b91a3a3efb7aULL:
+   (l.ps==0x64d8470e58c0a529ULL||l.ps==0x38fd345b1a45dff6ULL);
+  if(selected){
+   ++sceneProbeMatched;
+   if(l.inside){++sceneProbePassSkipped;}
+   else if(sceneProbeLastEpoch!=epoch){
+    auto desc=d->get_resource_desc(back);
+    const format f=format_to_default_typed(desc.texture.format);
+    const bool valid=desc.type==resource_type::texture_2d&&desc.texture.samples==1&&
+     desc.texture.levels==1&&desc.texture.depth_or_layers==1&&
+     desc.texture.width>=1280&&desc.texture.height>=720&&
+     (stage==0?(f==format::r10g10b10a2_unorm||f==format::r8g8b8a8_unorm):
+      (f==format::r16g16b16a16_float||f==format::r11g11b10_float));
+    if(!valid){++sceneProbeFormatSkipped;}
+    else{
+     internal=true;
+     if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
+     const float tint[4]={stage==0?0.9f:0.02f,stage==0?0.02f:0.9f,0.75f,1.f};
+     const reshade::api::rect area{int32_t(desc.texture.width/3),int32_t(desc.texture.height/3),
+      int32_t(desc.texture.width*2/3),int32_t(desc.texture.height*2/3)};
+     c->clear_render_target_view(l.rt,tint,1,&area);
+     internal=false;
+     ++sceneProbeInjected;sceneProbeLastEpoch=epoch;
+     if(legion_log&&sceneProbeInjected<=12){fprintf(legion_log,
+      "SCENE_PROBE_INJECT stage=%u epoch=%u ps=%016llx target=%llx size=%ux%u fmt=%u\\n",
+      stage,epoch,(unsigned long long)l.ps,(unsigned long long)back.handle,
+      desc.texture.width,desc.texture.height,unsigned(desc.texture.format));fflush(legion_log);}
+     return true; // original draw already executed once
+    }
+   }
+  }
+ }
  if(m && back.handle && !l.inside && budget.load() && (m==1?l.ps==0x7526b5bafb851dd3ULL:(l.ps==0x64d8470e58c0a529ULL||l.ps==0x38fd345b1a45dff6ULL))){
  auto td=d->get_resource_desc(back);
  if(td.type==resource_type::texture_2d && td.texture.width==1920 && td.texture.height==1080 && unsigned(td.texture.format)==(m==1?27u:10u)){
@@ -693,7 +734,7 @@ static void destroy_runtime(effect_runtime*r){
 static void pre_gui(effect_runtime*r){
  if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
  std::lock_guard<std::mutex>l(mx);
- if(lateTest&&enabled&&!neutral(settings)&&(!begin_frame.count(r)||begin_frame[r]!=frame)){
+ if(false&&lateTest&&enabled&&!neutral(settings)&&(!begin_frame.count(r)||begin_frame[r]!=frame)){
  auto*d=r->get_device();auto target=r->get_current_back_buffer();if(target.handle){
  auto desc=d->get_resource_desc(target);if(desc.type==resource_type::texture_2d&&desc.texture.samples==1){
  auto&v=present_rtvs[r][target.handle];if(!v.handle){auto f=format_to_default_typed(desc.texture.format);if(!d->create_resource_view(target,resource_usage::render_target,resource_view_desc(f),&v)){++blocked;native_status="Present fallback RTV creation failed";}}
@@ -705,13 +746,24 @@ static void pre_gui(effect_runtime*r){
 static void present(effect_runtime*r){
  if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
  std::lock_guard<std::mutex>l(mx);
- hud::active=hud::budget.load()!=0;
+ hud::active=hud::budget.load()!=0||hud::sceneProbe.load();
  if(hud::active.load() && hud::budget.fetch_sub(1)==1){hud::active=false;if(legion_log){fprintf(legion_log,"RT_SCAN_DONE\n");fflush(legion_log);}}
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.18a GUI Fix | HUD / native settings EXP");
- ImGui::Checkbox("Enable graphics effects",&enabled);
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.19 | Native Scene Hook Probe EXP");
+ ImGui::TextDisabled("Diagnostic build: no Present / pre-GUI color fallback. Effects staged until native pass is verified.");
+ ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);
+ ImGui::Separator();ImGui::TextUnformatted("EXPERIMENTAL PRE-HUD INJECTION (offline test only)");
+ bool probe=hud::sceneProbe.load();
+ if(ImGui::Checkbox("Enable native draw-site marker (magenta/cyan)",&probe))hud::sceneProbe=probe;
+ int probeStage=int(hud::sceneProbeStage.load());
+ const char* probeLabels[]={"A: known scene composite shader", "B: late FP16 candidate shaders"};
+ if(ImGui::Combo("Injection candidate",&probeStage,probeLabels,2))hud::sceneProbeStage=unsigned(probeStage);
+ ImGui::Text("Matched draws %u | injected %u | render-pass skips %u | format skips %u",
+  hud::sceneProbeMatched,hud::sceneProbeInjected,hud::sceneProbePassSkipped,hud::sceneProbeFormatSkipped);
+ ImGui::TextWrapped("Injects one central colour marker per frame AFTER a matched game draw. Magenta=A, cyan=B. It may be overwritten by later passes; neither match nor colour proves pre-HUD until visually verified.");
+ ImGui::TextDisabled("No fullscreen effect pipeline is injected yet; this build validates the safe native scene hook.");
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
  ImGui::Separator();ImGui::TextUnformatted("Native DLSS / DLAA (experimental)");
@@ -750,7 +802,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  if(ImGui::Button("Test color pass")){enabled=true;settings=GraphicsSettings{};settings.saturation=0;settings.vignette=.85f;}
  ImGui::Text("Read-only scene pipelines: %u",matched.load());
  ImGui::Text("Velocity candidate pipelines: %u",velocitySeen.load());
- ImGui::Checkbox("Pre-GUI fallback",&lateTest);
+ ImGui::TextDisabled("Pre-GUI fallback permanently disabled in v0.19 probe.");
  ImGui::Separator();ImGui::TextUnformatted("HUD protection");
  int protect=int(settings.hud);
  const char* protectionModes[]={"Off (final display)","Legacy zones (v0.11)","Scene-difference (strict experimental)"};
@@ -794,7 +846,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.18a GUI Fix EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.19 Native Scene Hook Probe EXP | no Present fallback\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
@@ -804,9 +856,9 @@ reshade::register_event<addon_event::bind_pipeline>(bindPS);
  reshade::register_event<addon_event::destroy_command_list>(hud::forget);
  reshade::register_event<addon_event::execute_command_list>(hud::execute);
 reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::bind_descriptor_tables>(hud::tables);reshade::register_event<addon_event::push_descriptors>(hud::inputs);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
-reshade::register_event<addon_event::draw_indexed>(traceIndex);reshade::register_event<addon_event::reshade_begin_effects>(begin_effects);
+reshade::register_event<addon_event::draw_indexed>(traceIndex); // No reshade_begin_effects: probe game draw sites only.
  reshade::register_event<addon_event::destroy_effect_runtime>(destroy_runtime);
  reshade::register_event<addon_event::reshade_present>(present);
- reshade::register_event<addon_event::reshade_overlay>(pre_gui);reshade::register_overlay("FC27 Enhanced",overlay);
+ reshade::register_overlay("FC27 Enhanced",overlay); // No pre-GUI fallback.
  }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",overlay);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
 }
