@@ -863,7 +863,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::Checkbox("Enable native scene processing",&probe);hud::sceneProbe=probe&&enabled;
  int probeStage=int(hud::sceneProbeStage.load());
  const char* probeLabels[]={"A: Display composite","B: 38fd345b FP16","C: 36cab3fc FP16","D: 0ad33591 FP16","E: 24169fdb FP16","F: cc29e1c5 RGBA8","G: 7526b5ba RGBA8","H: 64d8470e FP16"};
- bool protect=hud::exclude.load();if(ImGui::Checkbox("Exclude swapchain buffers",&protect))hud::exclude=protect;
+ bool excludeSwapchain=hud::exclude.load();if(ImGui::Checkbox("Exclude swapchain buffers",&excludeSwapchain))hud::exclude=excludeSwapchain;
  for(int i=0;i<8;i++){auto &s=hud::stats[i];ImGui::Text("%c matched %u | applied %u | skipped %u",'A'+i,s.hits.load(),s.ok.load(),s.skip.load());}
  if(ImGui::Combo("Injection candidate",&probeStage,probeLabels,8))hud::sceneProbeStage=unsigned(probeStage);
  ImGui::Text("Matched draws %u | injected %u | render-pass skips %u | format skips %u",
