@@ -198,7 +198,7 @@ static void motion(int samples,float scale,int debug){
  unsigned n=0,bits=0;memcpy(&bits,&scale,4);
  for(auto& o:objects){uint32_t u=0;if(!valid(o.at,o.type,u))continue;
  if(debug>=0)n+=set(o,0x234,1,unsigned(debug));
- else{n+=set(o,0x110,4,unsigned(samples));n+=set(o,0x1f8,4,bits);n+=set(o,0x2a8,1,1);}}
+ else{n+=set(o,0x110,4,unsigned(samples));n+=set(o,0x1f8,4,bits);n+=set(o,0x2a8,1,scale>0.f?1u:0u);}}
  status="Motion lab: "+std::to_string(n)+" field writes; verify visually";
 }
 static void mode(uint32_t u) {
@@ -751,7 +751,7 @@ static void present(effect_runtime*r){
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.19 | Native Scene Hook Probe EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.20 MB | Native Scene Hook Probe EXP");
  ImGui::TextDisabled("Diagnostic build: no Present / pre-GUI color fallback. Effects staged until native pass is verified.");
  ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);
  ImGui::Separator();ImGui::TextUnformatted("EXPERIMENTAL PRE-HUD INJECTION (offline test only)");
@@ -778,9 +778,11 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
   if(ImGui::Button("DLSS Balanced##native"))fb::mode(0x402);
   ImGui::SameLine();if(ImGui::Button("DLSS Quality##native"))fb::mode(0x403);
   if(ImGui::Button("DLAA##native"))fb::mode(0x406);
-  if(ImGui::Button("Force blur ON"))fb::forceBlur(1);ImGui::SameLine();if(ImGui::Button("Force blur OFF"))fb::forceBlur(0);
-  static float motionScale=1.f;
-  ImGui::SliderFloat("Native blur scale",&motionScale,0.f,2.f);
+  if(ImGui::Button("Force blur OFF"))fb::forceBlur(0);
+  static int pct=55;
+  ImGui::SliderInt("Blur strength",&pct,0,200,"%d%%",ImGuiSliderFlags_AlwaysClamp);
+  const float motionScale=pct*.001f;
+  ImGui::Text("Native %.3f | Apply with 8 or 16 below",motionScale);
   if(ImGui::Button("Performance 8"))fb::motion(8,motionScale,-1);
   ImGui::SameLine();if(ImGui::Button("Quality 16"))fb::motion(16,motionScale,-1);
   if(ImGui::Button("Velocity debug ON"))fb::motion(0,0,1);
@@ -846,7 +848,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.19 Native Scene Hook Probe EXP | no Present fallback\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.20 MB Native Scene Hook Probe EXP | no Present fallback\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
