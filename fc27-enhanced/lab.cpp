@@ -185,6 +185,17 @@ static bool set(Object& o,uint32_t off,unsigned n,uint32_t desired) {
  if(legion_log)fprintf(legion_log,"FB_WRITE object=%llx field=0x%x bytes=%u old=%08x new=%08x\n",(unsigned long long)o.at,off,n,old,desired);
  return true;
 }
+static void motion(int samples,float scale,int debug){
+ if(!layoutOk||!noExternal()){status="Scan settings and close external switch first";return;}
+ const auto image=(uintptr_t)GetModuleHandleW(nullptr);
+ auto check=[&](uintptr_t r,const char* name,unsigned off,uintptr_t t){Field f{};return fieldAt(image+r,f,objectSize)&&f.name==name&&f.off==off&&f.type==image+t;};
+ if(!check(0xec0eba0,"MotionBlurEnable",0x2a8,0xc137e20)||!check(0xec0ebe0,"MotionBlurScale",0x1f8,0xc137e78)||!check(0xec0ed20,"MotionBlurMaxSampleCount",0x110,0xc137e00)||!check(0xec0f3a0,"DrawDebugVelocityBuffer",0x234,0xc137e20)){status="Motion layout mismatch";return;}
+ unsigned n=0,bits=0;memcpy(&bits,&scale,4);
+ for(auto& o:objects){uint32_t u=0;if(!valid(o.at,o.type,u))continue;
+ if(debug>=0)n+=set(o,0x234,1,unsigned(debug));
+ else{n+=set(o,0x110,4,unsigned(samples));n+=set(o,0x1f8,4,bits);n+=set(o,0x2a8,1,1);}}
+ status="Motion lab: "+std::to_string(n)+" field writes; verify visually";
+}
 static void mode(uint32_t u) {
  if(!layoutOk||!noExternal()){status="Native mode locked: close external DLSS Switch first";return;}
  if(u!=0x400&&u!=0x401&&u!=0x402&&u!=0x403&&u!=0x406)return;
@@ -676,7 +687,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.15 HUD Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.16 Native Motion Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -692,7 +703,13 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
   if(ImGui::Button("DLSS Balanced##native"))fb::mode(0x402);
   ImGui::SameLine();if(ImGui::Button("DLSS Quality##native"))fb::mode(0x403);
   if(ImGui::Button("DLAA##native"))fb::mode(0x406);
-  ImGui::SameLine();if(ImGui::Button("Restore native settings"))fb::restore();
+  static float motionScale=1.f;
+  ImGui::SliderFloat("Native blur scale",&motionScale,0.f,2.f);
+  if(ImGui::Button("Performance 8"))fb::motion(8,motionScale,-1);
+  ImGui::SameLine();if(ImGui::Button("Quality 16"))fb::motion(16,motionScale,-1);
+  if(ImGui::Button("Velocity debug ON"))fb::motion(0,0,1);
+  ImGui::SameLine();if(ImGui::Button("Velocity debug OFF"))fb::motion(0,0,0);
+  if(ImGui::Button("Restore native settings"))fb::restore();
  }
  if(!fb::sharpFields.empty()&&fb::layoutOk&&!fb::objects.empty()){if(ImGui::Button("Remove validated native sharpening"))fb::sharpen();}
  else ImGui::TextDisabled("Native sharpening writes locked: separate owner not proven.");
@@ -753,7 +770,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.15 HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.16 Native Motion Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
