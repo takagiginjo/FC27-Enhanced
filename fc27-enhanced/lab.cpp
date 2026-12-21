@@ -761,7 +761,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  const char* probeLabels[]={"A: known scene composite shader", "B: late FP16 candidate shaders"};
  if(ImGui::Combo("Injection candidate",&probeStage,probeLabels,2))hud::sceneProbeStage=unsigned(probeStage);
  ImGui::Text("Matched draws %u | injected %u | render-pass skips %u | format skips %u",
-  hud::sceneProbeMatched,hud::sceneProbeInjected,hud::sceneProbePassSkipped,hud::sceneProbeFormatSkipped);
+  hud::sceneProbeMatched.load(),hud::sceneProbeInjected.load(),hud::sceneProbePassSkipped.load(),hud::sceneProbeFormatSkipped.load());
  ImGui::TextWrapped("Injects one central colour marker per frame AFTER a matched game draw. Magenta=A, cyan=B. It may be overwritten by later passes; neither match nor colour proves pre-HUD until visually verified.");
  ImGui::TextDisabled("No fullscreen effect pipeline is injected yet; this build validates the safe native scene hook.");
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
