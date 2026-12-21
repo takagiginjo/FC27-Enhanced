@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <string>
 #include <d3dcompiler.h>
+#include <d3d12.h>
+#include <wrl/client.h>
 #include <cstring>
 #include <vector>
 #include <algorithm>
@@ -269,6 +271,103 @@ static void ownerTick(){
 // HUD capture: no game PSO replacement, root signature changes, or descriptor tracking.
 // Only snapshot a known swapchain target after a fullscreen draw, outside render passes.
 // At presentation, compare the snapshot with final pixels and preserve changed pixels.
+struct GraphicsSettings{
+ float bloom=0,threshold=.75f,radius=6,ca=0;
+ float vignette=0,exposure=0,contrast=1,saturation=1;
+ float temperature=0,lighting=1,width=1920,height=1080;
+ float hdr=0,pad0=.65f,pad1=.75f,pad2=1.5f;
+ float hud=0,topZone=.15f,bottomZone=.14f,fade=.04f;
+ float side=.35f,radar=.12f,radarHeight=.20f,preview=0;
+ float hudDiff=.008f,sharpSuppression=0,edgeBlurPx=0,spare3=0;
+};
+static_assert(sizeof(GraphicsSettings)==28*sizeof(float),"HLSL constant layout");
+static GraphicsSettings settings;
+namespace lens {
+using Microsoft::WRL::ComPtr;
+static GraphicsSettings snapshot;
+static std::mutex sync;
+struct Track{bool clean=false;uint64_t pso=0;};
+static std::unordered_map<command_list*,Track> tracks;
+static void dirty(command_list*c,shader_stage st){if(unsigned(st)&unsigned(shader_stage::compute)){std::lock_guard<std::mutex> g(sync);tracks[c].clean=false;}}
+static void constants(command_list*c,shader_stage st,pipeline_layout,uint32_t,uint32_t,uint32_t,const void*){dirty(c,st);}
+struct Cache{ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pipe;ComPtr<ID3D12Resource> src,dst;bool tried=false;};
+static std::unordered_map<device*,Cache> cache;
+static void release(device*d){std::lock_guard<std::mutex> g(sync);cache.erase(d);}
+static const char code[]=R"CS(
+ByteAddressBuffer src:register(t0);
+RWByteAddressBuffer dst:register(u0);
+cbuffer C:register(b0){float4 a,b,c,d,e,f,g;uint pitch,kind;}
+uint addr(int2 p){p=clamp(p,int2(0,0),int2(c.zw)-1);return p.y*pitch+p.x*(kind==2?8:4);}
+float4 readpx(int2 p){
+ uint v=src.Load(addr(p));
+ if(kind==2){uint w=src.Load(addr(p)+4);return f16tof32(uint4(v&65535,v>>16,w&65535,w>>16));}
+ if(kind==3)return float4(f16tof32(uint3((v&2047)<<4,((v>>11)&2047)<<4,(v>>22)<<5)),1);
+ if(kind==1)return float4(v&1023,(v>>10)&1023,(v>>20)&1023,v>>30)/float4(1023,1023,1023,3);
+ return float4(v&255,(v>>8)&255,(v>>16)&255,v>>24)/255.;
+}
+float3 avg4(int2 p,int r){int2 q=int2(r,0);return (readpx(p+q).rgb+readpx(p-q).rgb+readpx(p+q.yx).rgb+readpx(p-q.yx).rgb)*.25;}
+[numthreads(8,8,1)]void main(uint3 tid:SV_DispatchThreadID){
+ int2 p=tid.xy;if(any(p>=int2(c.zw)))return;
+ float2 uv=(p+.5)/c.zw,xy=uv*2-1;float rad=length(xy)*.707107;
+ float4 orig=readpx(p);float3 col=orig.rgb;
+ if(a.w>0){float2 delta=xy*min(d.w,a.w*3*smoothstep(d.y*.8,d.y*.8+max(.01,d.z*.7),rad));int2 off=int2(round(delta));col.r=readpx(p+off).r;col.b=readpx(p-off).b;}
+ float blur=g.z*rad*rad;
+ if(blur+g.y>0)col=lerp(col,avg4(p,max(1,(int)round(blur))),saturate(blur*.5+g.y*.6));
+ if(a.x>0)col+=max(0,avg4(p,(int)a.z)-a.y)*a.x;
+ col*=exp2(b.y)*c.y*float3(1+c.x*.12,1,1-c.x*.12);
+ col=(col-.18)*b.z+.18;
+ col=lerp(dot(col,float3(.2126,.7152,.0722)).xxx,col,b.w)*(1-b.x*rad*rad);
+ if(e.x>.5){float edge=min(uv.x,1-uv.x);if((edge<f.x&&(uv.y<e.y||uv.y>1-e.z))||(abs(uv.x-.5)<f.y&&uv.y>1-f.z))col=orig.rgb;}
+ float4 o=float4(max(col,0),orig.a);uint at=addr(p);
+ if(kind==2){uint4 h=f32tof16(o);dst.Store2(at,uint2(h.x|(h.y<<16),h.z|(h.w<<16)));return;}
+ if(kind==3){uint3 h=f32tof16(min(o.rgb,64512.));dst.Store(at,(h.x>>4)|((h.y>>4)<<11)|((h.z>>5)<<22));return;}
+ uint4 q=uint4(round(saturate(o)*(kind==1?float4(1023,1023,1023,3):float4(255,255,255,255))));
+ dst.Store(at,kind==1?q.x|(q.y<<10)|(q.z<<20)|(q.w<<30):q.x|(q.y<<8)|(q.z<<16)|(q.w<<24));
+}
+)CS";
+static bool run(command_list*c,resource res,format fmt){
+ std::lock_guard<std::mutex> guard(sync);
+ auto t=tracks[c];if(!t.clean||!t.pso||c->get_device()->get_api()!=device_api::d3d12)return false;
+ auto cl=reinterpret_cast<ID3D12GraphicsCommandList*>(c->get_native());
+ auto tex=reinterpret_cast<ID3D12Resource*>(res.handle);
+ ComPtr<ID3D12Device> dev;if(FAILED(tex->GetDevice(IID_PPV_ARGS(&dev))))return false;
+ auto td=tex->GetDesc();D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT64 bytes=0;
+ dev->GetCopyableFootprints(&td,0,1,0,&fp,nullptr,nullptr,&bytes);
+ constexpr UINT64 cap=4096ull*2160*8;if(bytes>cap)return false;
+ auto&k=cache[c->get_device()];
+ if(!k.tried){
+ k.tried=true;D3D12_ROOT_PARAMETER rp[3]={};rp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;rp[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;rp[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;rp[2].Constants.Num32BitValues=30;
+ D3D12_ROOT_SIGNATURE_DESC rd{};rd.NumParameters=3;rd.pParameters=rp;
+ auto ser=reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(GetProcAddress(GetModuleHandleW(L"d3d12.dll"),"D3D12SerializeRootSignature"));
+ ComPtr<ID3DBlob> blob,cs,err;
+ if(!ser||FAILED(ser(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr))||FAILED(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&k.root))))return false;
+ if(FAILED(D3DCompile(code,sizeof(code)-1,nullptr,nullptr,nullptr,"main","cs_5_1",0,0,&cs,&err))){if(err&&legion_log)fprintf(legion_log,"LENS %s\n",(char*)err->GetBufferPointer());return false;}
+ D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=k.root.Get();pd.CS={cs->GetBufferPointer(),cs->GetBufferSize()};
+ if(FAILED(dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&k.pipe))))return false;
+ D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+ D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=cap;bd.Height=bd.DepthOrArraySize=bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+ if(FAILED(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&k.src))))return false;
+ bd.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+ if(FAILED(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&k.dst))))return false;
+ }
+ if(!k.dst||!k.pipe)return false;
+ auto transition=[&](ID3D12Resource*x,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after){D3D12_RESOURCE_BARRIER bar{};bar.Transition={x,0,before,after};cl->ResourceBarrier(1,&bar);};
+ D3D12_TEXTURE_COPY_LOCATION image{},buf{};image.pResource=tex;buf.pResource=k.src.Get();buf.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;buf.PlacedFootprint=fp;
+ transition(tex,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+ cl->CopyTextureRegion(&buf,0,0,0,&image,nullptr);
+ transition(k.src.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+ cl->SetPipelineState(k.pipe.Get());cl->SetComputeRootSignature(k.root.Get());cl->SetComputeRootShaderResourceView(0,k.src->GetGPUVirtualAddress());cl->SetComputeRootUnorderedAccessView(1,k.dst->GetGPUVirtualAddress());
+ auto cfg=snapshot;cfg.width=float(td.Width);cfg.height=float(td.Height);
+ UINT extra[]={fp.Footprint.RowPitch,fmt==format::r10g10b10a2_unorm?1u:fmt==format::r16g16b16a16_float?2u:fmt==format::r11g11b10_float?3u:0u};
+ cl->SetComputeRoot32BitConstants(2,28,&cfg,0);cl->SetComputeRoot32BitConstants(2,2,extra,28);cl->Dispatch((UINT(td.Width)+7)/8,(td.Height+7)/8,1);
+ cl->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(t.pso));
+ transition(k.src.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+ transition(k.dst.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+ transition(tex,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);buf.pResource=k.dst.Get();cl->CopyTextureRegion(&image,0,0,0,&buf,nullptr);
+ transition(tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_RENDER_TARGET);
+ transition(k.dst.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);return true;
+}
+}
 namespace hud {
 static std::atomic<unsigned> inputCount{0};
 static std::atomic<unsigned> mark{0};
@@ -330,12 +429,12 @@ static bool begin(command_list*c,uint32_t,const render_pass_render_target_desc*,
 static bool end(command_list*c){
  if(internal||!active.load())return false;std::lock_guard<std::mutex>g(lock);lists[c].inside=false;return false;
 }
-static void reset(command_list*c){
+static void reset(command_list*c){ {std::lock_guard<std::mutex> g(lens::sync);lens::tracks[c]={true,0};}
  if(!active.load())return;
  std::lock_guard<std::mutex>g(lock);lists.erase(c);
  for(auto&kv:slots)if(kv.second.recordedOn==c&&kv.second.submitted!=kv.second.recorded){kv.second.recorded=~0u;kv.second.recordedOn=nullptr;}
 }
-static void forget(command_list*c){
+static void forget(command_list*c){ {std::lock_guard<std::mutex> g(lens::sync);lens::tracks.erase(c);}
  std::lock_guard<std::mutex>g(lock);lists.erase(c);knownQueues.erase(c);
  for(auto& kv:slots)if(kv.second.recordedOn==c&&kv.second.submitted!=kv.second.recorded){kv.second.recorded=~0u;kv.second.recordedOn=nullptr;}
 }
@@ -347,12 +446,12 @@ static void execute(command_queue*q,command_list*c){
   if(s.recordedOn==c&&s.recorded==epoch&&s.queue==q&&s.submitted!=epoch){s.submitted=epoch;++submittedCount;}
  }
 }
-static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t,uint32_t,const uint32_t*){
+static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t,uint32_t,const uint32_t*){lens::dirty(c,stages);
  if(internal||!active.load()||!budget.load()||mark.load()!=1||!t||inputCount.load()>=48)return;
  std::lock_guard<std::mutex> guard(lock);auto it=lists.find(c);if(it==lists.end()||it->second.ps!=0x7526b5bafb851dd3ULL)return;
  for(unsigned i=0;i<count&&inputCount.fetch_add(1)<48;i++)if(legion_log)fprintf(legion_log,"A_TABLE param=%u table=%llx layout=%llx\n",first+i,(unsigned long long)t[i].handle,(unsigned long long)layout.handle);
 }
-static void inputs(command_list*c,shader_stage stages,pipeline_layout,uint32_t,const descriptor_table_update& u){
+static void inputs(command_list*c,shader_stage stages,pipeline_layout,uint32_t,const descriptor_table_update& u){lens::dirty(c,stages);
  if(internal||!active.load()||!budget.load()||mark.load()!=1||u.type!=descriptor_type::shader_resource_view||!u.descriptors||inputCount.load()>=48)return;
  std::lock_guard<std::mutex> guard(lock);auto it=lists.find(c);if(it==lists.end()||it->second.ps!=0x7526b5bafb851dd3ULL)return;
  auto*d=c->get_device();auto v=static_cast<const resource_view*>(u.descriptors);
@@ -387,11 +486,9 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
     else{
      internal=true;
      if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
-     const float tint[4]={stage==0?0.9f:0.02f,stage==0?0.02f:0.9f,0.75f,1.f};
-     const reshade::api::rect area{int32_t(desc.texture.width/3),int32_t(desc.texture.height/3),
-      int32_t(desc.texture.width*2/3),int32_t(desc.texture.height*2/3)};
-     c->clear_render_target_view(l.rt,tint,1,&area);
+     bool processed=lens::run(c,back,f);
      internal=false;
+     if(!processed){++sceneProbePassSkipped;return true;}
      ++sceneProbeInjected;sceneProbeLastEpoch=epoch;
      if(legion_log&&sceneProbeInjected<=12){fprintf(legion_log,
       "SCENE_PROBE_INJECT stage=%u epoch=%u ps=%016llx target=%llx size=%ux%u fmt=%u\\n",
@@ -482,6 +579,7 @@ struct Hit{uint64_t list,ps;uint32_t count,instances;};
 static Hit hits[512];static unsigned totalHits;
 static std::unordered_map<uint64_t,uint64_t> currentPS;
 static void bindPS(command_list*c,pipeline_stage stages,pipeline p){
+ if(!hud::internal){std::lock_guard<std::mutex> g(lens::sync);auto &tr=lens::tracks[c];if(unsigned(stages)&unsigned(pipeline_stage::pixel_shader))tr.pso=p.handle;else if(unsigned(stages)&unsigned(pipeline_stage::compute_shader))tr.clean=false;}
  if(hud::internal||(!armed.load()&&!hud::active.load())||!(unsigned(stages)&(unsigned(pipeline_stage::pixel_shader)|unsigned(pipeline_stage::compute_shader))))return;
  uint64_t hash=0;{
  std::lock_guard<std::mutex> g(traceLock);auto it=hashes.find(p.handle);hash=it==hashes.end()?0:it->second;
@@ -563,17 +661,6 @@ static bool enabled=false,lateTest=true;
 static unsigned frame=0,callbacks=0,applied=0,blocked=0,present_fallbacks=0;
 static std::unordered_map<effect_runtime*,unsigned> begin_frame;
 static std::unordered_map<effect_runtime*,std::unordered_map<uint64_t,resource_view>> present_rtvs;
-struct GraphicsSettings{
- float bloom=0,threshold=.75f,radius=6,ca=0;
- float vignette=0,exposure=0,contrast=1,saturation=1;
- float temperature=0,lighting=1,width=1920,height=1080;
- float hdr=0,pad0=.65f,pad1=.75f,pad2=1.5f;
- float hud=0,topZone=.15f,bottomZone=.14f,fade=.04f;
- float side=.35f,radar=.12f,radarHeight=.20f,preview=0;
- float hudDiff=.008f,sharpSuppression=0,edgeBlurPx=0,spare3=0;
-};
-static_assert(sizeof(GraphicsSettings)==28*sizeof(float),"HLSL constant layout");
-static GraphicsSettings settings;
 static const char* shader_source=R"HLSL(
 cbuffer Settings:register(b0){
  float bloom,threshold,radius,ca;
@@ -753,18 +840,18 @@ static void present(effect_runtime*r){
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.20 MB | Native Scene Hook Probe EXP");
- ImGui::TextDisabled("Diagnostic build: no Present / pre-GUI color fallback. Effects staged until native pass is verified.");
- ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.21 | Native Scene Compute EXP");
+ ImGui::TextDisabled("Native A/B compute only. No Present or GUI fallback.");
+ ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);{std::lock_guard<std::mutex> guard(lens::sync);lens::snapshot=settings;}
  ImGui::Separator();ImGui::TextUnformatted("EXPERIMENTAL PRE-HUD INJECTION (offline test only)");
- bool probe=hud::sceneProbe.load();
- if(ImGui::Checkbox("Enable native draw-site marker (magenta/cyan)",&probe))hud::sceneProbe=probe;
+ static bool probe=false;
+ ImGui::Checkbox("Enable native scene processing",&probe);hud::sceneProbe=probe&&enabled;
  int probeStage=int(hud::sceneProbeStage.load());
  const char* probeLabels[]={"A: known scene composite shader", "B: late FP16 candidate shaders"};
  if(ImGui::Combo("Injection candidate",&probeStage,probeLabels,2))hud::sceneProbeStage=unsigned(probeStage);
  ImGui::Text("Matched draws %u | injected %u | render-pass skips %u | format skips %u",
   hud::sceneProbeMatched.load(),hud::sceneProbeInjected.load(),hud::sceneProbePassSkipped.load(),hud::sceneProbeFormatSkipped.load());
- ImGui::TextWrapped("Injects one central colour marker per frame AFTER a matched game draw. Magenta=A, cyan=B. It may be overwritten by later passes; neither match nor colour proves pre-HUD until visually verified.");
+ ImGui::TextWrapped("Compute pass after selected draw. Skips lists with prior compute bindings. HUD order unverified.");
  ImGui::TextDisabled("No fullscreen effect pipeline is injected yet; this build validates the safe native scene hook.");
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -850,12 +937,13 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.20 MB Native Scene Hook Probe EXP | no Present fallback\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.21 Native Scene Compute EXP | no Present fallback\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
  reshade::register_event<addon_event::begin_render_pass>(hud::begin);
  reshade::register_event<addon_event::end_render_pass>(hud::end);
+ reshade::register_event<addon_event::push_constants>(lens::constants);reshade::register_event<addon_event::destroy_device>(lens::release);
  reshade::register_event<addon_event::reset_command_list>(hud::reset);
  reshade::register_event<addon_event::destroy_command_list>(hud::forget);
  reshade::register_event<addon_event::execute_command_list>(hud::execute);
