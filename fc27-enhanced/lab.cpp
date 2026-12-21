@@ -677,7 +677,7 @@ static void apply_color(effect_runtime*r,command_list*c,resource_view rtv,resour
  c->push_descriptors(shader_stage::pixel,x.layout,1,u);c->push_constants(shader_stage::pixel,x.layout,0,0,28,&cfg);c->draw(3,1,0,0);
  if(target_state!=resource_usage::render_target)c->barrier(target,resource_usage::render_target,target_state);
  hud::internal=false;
- ++applied;native_status=pre.handle?"Scene-difference HUD pass applied (validate preview)":target_state==resource_usage::present?"Display-color applied (present fallback)":"Display-color pass applied";
+ ++applied;native_status=pre.handle?"Scene-difference HUD pass applied (validate preview)":target_state==resource_usage::present?"Display-color applied (pre-GUI)":"Display-color pass applied";
  if(applied==1&&legion_log){fprintf(legion_log,"FIRST_APPLIED %ux%u fmt=%u\n",x.width,x.height,unsigned(fmt));fflush(legion_log);}
 }
 static void begin_effects(effect_runtime*r,command_list*c,resource_view rtv,resource_view){
@@ -690,24 +690,27 @@ static void destroy_runtime(effect_runtime*r){
  r->get_command_queue()->wait_idle();hud::destroy(r);
  begin_frame.erase(r);
 }
+static void pre_gui(effect_runtime*r){
+ if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
+ std::lock_guard<std::mutex>l(mx);
+ if(lateTest&&enabled&&!neutral(settings)&&(!begin_frame.count(r)||begin_frame[r]!=frame)){
+ auto*d=r->get_device();auto target=r->get_current_back_buffer();if(target.handle){
+ auto desc=d->get_resource_desc(target);if(desc.type==resource_type::texture_2d&&desc.texture.samples==1){
+ auto&v=present_rtvs[r][target.handle];if(!v.handle){auto f=format_to_default_typed(desc.texture.format);if(!d->create_resource_view(target,resource_usage::render_target,resource_view_desc(f),&v)){++blocked;native_status="Present fallback RTV creation failed";}}
+ if(v.handle){++present_fallbacks;begin_frame[r]=frame;apply_color(r,r->get_command_queue()->get_immediate_command_list(),v,resource_usage::present);}
+ }}
+ }
+
+}
 static void present(effect_runtime*r){
  if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
  std::lock_guard<std::mutex>l(mx);
  hud::active=hud::budget.load()!=0;
  if(hud::active.load() && hud::budget.fetch_sub(1)==1){hud::active=false;if(legion_log){fprintf(legion_log,"RT_SCAN_DONE\n");fflush(legion_log);}}
  fb::tick();fb::ownerTick();
- // ReShade can skip begin_effects when no FX techniques are installed. Apply once in
- // present instead, on its immediate graphics command list, with PRESENT barriers.
- if(lateTest&&enabled&&!neutral(settings)&&(!begin_frame.count(r)||begin_frame[r]!=frame)){
- auto*d=r->get_device();auto target=r->get_current_back_buffer();if(target.handle){
- auto desc=d->get_resource_desc(target);if(desc.type==resource_type::texture_2d&&desc.texture.samples==1){
- auto&v=present_rtvs[r][target.handle];if(!v.handle){auto f=format_to_default_typed(desc.texture.format);if(!d->create_resource_view(target,resource_usage::render_target,resource_view_desc(f),&v)){++blocked;native_status="Present fallback RTV creation failed";}}
- if(v.handle){++present_fallbacks;apply_color(r,r->get_command_queue()->get_immediate_command_list(),v,resource_usage::present);}
- }}
- }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.18 FP16 Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.18a GUI Fix | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -747,7 +750,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  if(ImGui::Button("Test color pass")){enabled=true;settings=GraphicsSettings{};settings.saturation=0;settings.vignette=.85f;}
  ImGui::Text("Read-only scene pipelines: %u",matched.load());
  ImGui::Text("Velocity candidate pipelines: %u",velocitySeen.load());
- ImGui::Checkbox("Present fallback (also affects ReShade UI)",&lateTest);
+ ImGui::Checkbox("Pre-GUI fallback",&lateTest);
  ImGui::Separator();ImGui::TextUnformatted("HUD protection");
  int protect=int(settings.hud);
  const char* protectionModes[]={"Off (final display)","Legacy zones (v0.11)","Scene-difference (strict experimental)"};
@@ -791,7 +794,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.18 FP16 Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.18a GUI Fix EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
@@ -804,6 +807,6 @@ reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(trac
 reshade::register_event<addon_event::draw_indexed>(traceIndex);reshade::register_event<addon_event::reshade_begin_effects>(begin_effects);
  reshade::register_event<addon_event::destroy_effect_runtime>(destroy_runtime);
  reshade::register_event<addon_event::reshade_present>(present);
- reshade::register_overlay("FC27 Enhanced",overlay);
+ reshade::register_event<addon_event::reshade_overlay>(pre_gui);reshade::register_overlay("FC27 Enhanced",overlay);
  }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",overlay);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
 }
