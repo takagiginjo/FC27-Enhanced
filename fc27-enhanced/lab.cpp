@@ -268,6 +268,7 @@ static std::unordered_map<uint64_t,Slot> slots;
 static std::unordered_map<command_list*,List> lists;
 static std::unordered_map<command_list*,command_queue*> knownQueues;
 static std::vector<uint64_t> candidates;
+static std::atomic<unsigned> budget{0};
 static unsigned epoch=0,recordedCount=0,submittedCount=0,renderPassReject=0;
 static bool beforeDraw=false;
 static uint64_t selection=0,lastHash=0;
@@ -330,7 +331,15 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  auto it=lists.find(c);if(it==lists.end())return false;auto& l=it->second;
  if(!l.ps||!l.rt.handle)return false;
  auto* d=c->get_device();if(d->get_api()!=device_api::d3d12)return false;
- auto back=d->get_resource_from_view(l.rt);auto i=slots.find(back.handle);if(i==slots.end())return false;
+ auto back=d->get_resource_from_view(l.rt);if(back.handle && budget.load() && candidates.size()<64){
+ auto desc=d->get_resource_desc(back);
+ if(desc.type==resource_type::texture_2d && desc.texture.width>=640 && desc.texture.height>=360){
+ uint64_t key=l.ps^back.handle;
+ for(auto k:candidates)if(k==key)return false;
+ candidates.push_back(key);
+ if(legion_log)fprintf(legion_log,"RT_SCAN ps=%016llx target=%llx %ux%u fmt=%u inside=%u\n",(unsigned long long)l.ps,(unsigned long long)back.handle,unsigned(desc.texture.width),unsigned(desc.texture.height),unsigned(desc.texture.format),unsigned(l.inside));
+ }}
+ return false; auto i=slots.find(back.handle);if(i==slots.end())return false;
  auto& s=i->second;if(s.dev!=d||!s.srv.handle)return false;
  auto q=knownQueues.find(c);if(q==knownQueues.end()||q->second!=s.queue)return false;
  if(l.inside){++renderPassReject;return false;}
@@ -473,7 +482,7 @@ struct GraphicsSettings{
  float vignette=0,exposure=0,contrast=1,saturation=1;
  float temperature=0,lighting=1,width=1920,height=1080;
  float hdr=0,pad0=.65f,pad1=.75f,pad2=1.5f;
- float hud=2,topZone=.15f,bottomZone=.14f,fade=.04f;
+ float hud=0,topZone=.15f,bottomZone=.14f,fade=.04f;
  float side=.35f,radar=.12f,radarHeight=.20f,preview=0;
  float hudDiff=.008f,sharpSuppression=0,edgeBlurPx=0,spare3=0;
 };
@@ -506,7 +515,6 @@ float difference(int2 p){
 float4 PS(float4 pos:SV_Position):SV_Target{
  float2 uv=pos.xy/float2(width,height),px=1/float2(width,height);
  float2 radial=uv-.5;float3 col=color(uv);
- if(preview>1.5 && hud>1.5)return PreHUD.Load(int3(int2(pos.xy),0));
  float3 originalRGB=Scene.Load(int3(int2(pos.xy),0)).rgb;float protect=0;
  if(hud>1.5){
  int2 p=int2(pos.xy);float d=difference(p);
@@ -640,8 +648,8 @@ static void destroy_runtime(effect_runtime*r){
 static void present(effect_runtime*r){
  if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
  std::lock_guard<std::mutex>l(mx);
- hud::active=enabled&&settings.hud>1.5f;
- if(hud::active.load())hud::prepare(r,r->get_current_back_buffer(),frame);
+ hud::active=hud::budget.load()!=0;
+ if(hud::active.load() && hud::budget.fetch_sub(1)==1){hud::active=false;if(legion_log){fprintf(legion_log,"RT_SCAN_DONE\n");fflush(legion_log);}}
  fb::tick();fb::ownerTick();
  // ReShade can skip begin_effects when no FX techniques are installed. Apply once in
  // present instead, on its immediate graphics command list, with PRESENT barriers.
@@ -654,7 +662,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.13b HUD Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.14 HUD Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -691,9 +699,11 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::Separator();ImGui::TextUnformatted("HUD protection");
  int protect=int(settings.hud);
  const char* protectionModes[]={"Off (final display)","Legacy zones (v0.11)","Scene-difference (strict experimental)"};
- if(ImGui::Combo("Protection mode",&protect,protectionModes,3))settings.hud=float(protect);
+ if(ImGui::Combo("Protection mode",&protect,protectionModes,2))settings.hud=float(protect);
  auto flag=[](const char* label,float& v){bool b=v>.5f;if(ImGui::Checkbox(label,&b))v=b?1.f:0.f;};
- int viewMode=int(settings.preview); if(settings.hud<1.5f&&viewMode>1)settings.preview=0; else if(ImGui::Combo("HUD preview",&viewMode,"Off\0Protected pixels\0Raw snapshot\0",settings.hud>1.5f?3:2))settings.preview=float(viewMode);
+ settings.preview=0;
+ if(ImGui::Button("Scan render targets (8 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::budget=8;}
+ ImGui::TextUnformatted("Passive scan only - no snapshot or draw replay.");
  if(settings.hud>1.5f){
   ImGui::TextWrapped("The first frames teach the capture which queue owns each command list. Compare the captured scene with final output. Changed pixels are protected. If no matching submitted backbuffer snapshot exists, graphics effects are skipped. Verify the preview: green should cover UI, not the pitch.");
   ImGui::SliderFloat("Pixel difference threshold",&settings.hudDiff,.001f,.08f,"%.3f");
@@ -707,7 +717,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
   ImGui::SliderFloat("Radar height",&settings.radarHeight,0,.4f);
   ImGui::SliderFloat("Zone feather",&settings.fade,0,.15f);
  }
- hud::active=enabled&&settings.hud>1.5f;
+ hud::active=hud::budget.load()!=0;
  if(ImGui::Button("Capture next 3 frames (draw + compute)")){std::lock_guard<std::mutex> g(traceLock);if(!pending)pending=4;}
  if(ImGui::Button("Scan DLSS and sharpening fields"))namesProbe();
  if(ImGui::Button("Check DLSS modules")){const bool sl=GetModuleHandleW(L"sl.interposer.dll")!=nullptr,dl=GetModuleHandleW(L"sl.dlss.dll")!=nullptr,ng=GetModuleHandleW(L"nvngx_dlss.dll")!=nullptr;if(legion_log){fprintf(legion_log,"MODULES interposer=%d sl_dlss=%d nvngx_dlss=%d\n",int(sl),int(dl),int(ng));fflush(legion_log);}}
@@ -726,7 +736,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.13b HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.14 HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
