@@ -269,6 +269,7 @@ static std::unordered_map<command_list*,List> lists;
 static std::unordered_map<command_list*,command_queue*> knownQueues;
 static std::vector<uint64_t> candidates;
 static unsigned epoch=0,recordedCount=0,submittedCount=0,renderPassReject=0;
+static bool beforeDraw=false;
 static uint64_t selection=0,lastHash=0;
 static void release(Slot& s){if(!s.dev)return;if(s.srv.handle)s.dev->destroy_resource_view(s.srv);if(s.snapshot.handle)s.dev->destroy_resource(s.snapshot);s=Slot{};}
 static bool supported(format f){return f==format::r10g10b10a2_unorm||f==format::r8g8b8a8_unorm||f==format::b8g8r8a8_unorm||f==format::r16g16b16a16_float||f==format::r11g11b10_float;}
@@ -340,7 +341,7 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  // The original draw executes once. Only transfer states are touched and restored.
  // No bindings/root signatures or descriptor heaps are replaced on game command lists.
  internal=true;
- if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
+ if(!beforeDraw) if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
  resource rr[]={back,s.snapshot};
  resource_usage orig[]={resource_usage::render_target,resource_usage::shader_resource};
  resource_usage transfer[]={resource_usage::copy_source,resource_usage::copy_dest};
@@ -348,7 +349,7 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  internal=false;
  s.recorded=epoch;s.recordedOn=c;s.submitted=~0u;lastHash=l.ps;++recordedCount;
  if(recordedCount<=5&&legion_log){fprintf(legion_log,"HUD_CAPTURE frame=%u back=%llx hash=%016llx\n",epoch,(unsigned long long)back.handle,(unsigned long long)l.ps);fflush(legion_log);}
- return true;
+ return !beforeDraw;
 }
 static resource_view get(resource back,format fmt,unsigned frame,command_queue*q){
  std::lock_guard<std::mutex>g(lock);auto i=slots.find(back.handle);
@@ -362,6 +363,8 @@ static void destroy(effect_runtime*r){
 }
 static void ui(){
  std::lock_guard<std::mutex>g(lock);
+ if(ImGui::Checkbox("Capture BEFORE selected draw (experimental)",&beforeDraw)&&legion_log)fprintf(legion_log,"HUD_BEFORE=%d\n",int(beforeDraw));
+ ImGui::TextWrapped("Before may show stale or empty pixels. Use raw preview to validate; leave off for normal play.");
  ImGui::Text("Scene snapshots %u | submitted %u | in-render-pass skips %u",recordedCount,submittedCount,renderPassReject);
  ImGui::Text("Last captured pixel shader: %016llx",(unsigned long long)lastHash);
  const char* label=selection?"Selected exact fullscreen shader":"Auto: first fullscreen backbuffer draw";
@@ -503,6 +506,7 @@ float difference(int2 p){
 float4 PS(float4 pos:SV_Position):SV_Target{
  float2 uv=pos.xy/float2(width,height),px=1/float2(width,height);
  float2 radial=uv-.5;float3 col=color(uv);
+ if(preview>1.5 && hud>1.5)return PreHUD.Load(int3(int2(pos.xy),0));
  float3 originalRGB=Scene.Load(int3(int2(pos.xy),0)).rgb;float protect=0;
  if(hud>1.5){
  int2 p=int2(pos.xy);float d=difference(p);
@@ -636,7 +640,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.12 | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.13 HUD Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -675,7 +679,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  const char* protectionModes[]={"Off (final display)","Legacy zones (v0.11)","Scene-difference (strict experimental)"};
  if(ImGui::Combo("Protection mode",&protect,protectionModes,3))settings.hud=float(protect);
  auto flag=[](const char* label,float& v){bool b=v>.5f;if(ImGui::Checkbox(label,&b))v=b?1.f:0.f;};
- flag("Preview protected pixels",settings.preview);
+ int viewMode=int(settings.preview); if(settings.hud<1.5f&&viewMode>1)settings.preview=0; else if(ImGui::Combo("HUD preview",&viewMode,"Off\0Protected pixels\0Raw snapshot\0",settings.hud>1.5f?3:2))settings.preview=float(viewMode);
  if(settings.hud>1.5f){
   ImGui::TextWrapped("The first frames teach the capture which queue owns each command list. Compare the captured scene with final output. Changed pixels are protected. If no matching submitted backbuffer snapshot exists, graphics effects are skipped. Verify the preview: green should cover UI, not the pitch.");
   ImGui::SliderFloat("Pixel difference threshold",&settings.hudDiff,.001f,.08f,"%.3f");
@@ -705,7 +709,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.12 EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.13 HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
