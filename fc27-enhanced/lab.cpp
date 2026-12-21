@@ -254,6 +254,7 @@ static void ownerTick(){
 // Only snapshot a known swapchain target after a fullscreen draw, outside render passes.
 // At presentation, compare the snapshot with final pixels and preserve changed pixels.
 namespace hud {
+static std::atomic<unsigned> mark{0};
 struct Slot {
  effect_runtime* owner=nullptr; device* dev=nullptr; command_queue* queue=nullptr;
  resource source={0}, snapshot={0}; resource_view srv={0};
@@ -331,7 +332,20 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  auto it=lists.find(c);if(it==lists.end())return false;auto& l=it->second;
  if(!l.ps||!l.rt.handle)return false;
  auto* d=c->get_device();if(d->get_api()!=device_api::d3d12)return false;
- auto back=d->get_resource_from_view(l.rt);if(back.handle && budget.load() && candidates.size()<64){
+ auto back=d->get_resource_from_view(l.rt);unsigned m=mark.load();
+ if(m && back.handle && !l.inside && budget.load() && l.ps==(m==1?0x7526b5bafb851dd3ULL:0x64d8470e58c0a529ULL)){
+ auto td=d->get_resource_desc(back);
+ if(td.type==resource_type::texture_2d && td.texture.width==1920 && td.texture.height==1080 && unsigned(td.texture.format)==(m==1?27u:10u)){
+ internal=true;
+ if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
+ const float tint[4]={0.8f,0.02f,0.6f,1.f};
+ const reshade::api::rect strip{0,0,720,185};
+ c->clear_render_target_view(l.rt,tint,1,&strip);
+ internal=false;
+ if(candidates.empty()){candidates.push_back(l.ps);if(legion_log){fprintf(legion_log,"HUD_MARK mode=%u ps=%016llx\n",m,(unsigned long long)l.ps);fflush(legion_log);}}
+ return true;}}
+ if(m)return false;
+ if(back.handle && budget.load() && candidates.size()<64){
  auto desc=d->get_resource_desc(back);
  if(desc.type==resource_type::texture_2d && desc.texture.width>=640 && desc.texture.height>=360){
  uint64_t key=l.ps^back.handle;
@@ -662,7 +676,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.14 HUD Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.15 HUD Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -702,7 +716,10 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  if(ImGui::Combo("Protection mode",&protect,protectionModes,2))settings.hud=float(protect);
  auto flag=[](const char* label,float& v){bool b=v>.5f;if(ImGui::Checkbox(label,&b))v=b?1.f:0.f;};
  settings.preview=0;
- if(ImGui::Button("Scan render targets (8 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::budget=8;}
+ if(ImGui::Button("Scan render targets (8 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=0;hud::budget=8;}
+ if(!hud::budget.load()){
+ if(ImGui::Button("Mark A - RGBA8 (90 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=1;hud::budget=90;}
+ if(ImGui::Button("Mark B - FP16 (90 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=2;hud::budget=90;}}
  ImGui::TextUnformatted("Passive scan only - no snapshot or draw replay.");
  if(settings.hud>1.5f){
   ImGui::TextWrapped("The first frames teach the capture which queue owns each command list. Compare the captured scene with final output. Changed pixels are protected. If no matching submitted backbuffer snapshot exists, graphics effects are skipped. Verify the preview: green should cover UI, not the pitch.");
@@ -736,7 +753,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.14 HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.15 HUD Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
