@@ -1,4 +1,4 @@
-name: FC27 Enhanced Experimental
+name: FC27 Enhanced Experimental v0.22
 on:
   push:
     paths: ['fc27-enhanced/**', '.github/workflows/fc27-enhanced.yml']
