@@ -531,9 +531,8 @@ float4 PS(float4 pos:SV_Position):SV_Target{
  float2 off=normalize(radial)*px*min(pad2,ca*1.5*w);
  col.r=filtered(uv+off).r;col.b=filtered(uv-off).b;}}
  if(edgeBlurPx>0){
- float2 dir=radial*float2(width,height);
- float2 edgeOffset=dir/max(length(dir),.001)*px*edgeBlurPx*smoothstep(.30,.70,length(radial));
- col=lerp(col,(filtered(uv+edgeOffset).rgb+filtered(uv-edgeOffset).rgb)*.5,.35*smoothstep(.30,.70,length(radial)));
+ float lensK=smoothstep(.30,.70,length(radial));float2 lensD=.70710678*px*edgeBlurPx*lensK;
+ if(lensK>0)col=lerp(col,.25*(filtered(uv+(lensD)).rgb+filtered(uv+(-lensD)).rgb+filtered(uv+(float2(lensD.x,-lensD.y))).rgb+filtered(uv+(float2(-lensD.x,lensD.y))).rgb),.7*lensK);
  }
  if(sharpSuppression>0){
  float3 Yw=float3(.2126,.7152,.0722);
@@ -718,7 +717,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::SliderFloat("CA protected center",&settings.pad0,0,1);
  ImGui::SliderFloat("CA smooth falloff",&settings.pad1,0,1);
  ImGui::SliderFloat("CA cap (pixels)",&settings.pad2,0,5);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
- ImGui::SliderFloat("Radial blur (corner px)",&settings.edgeBlurPx,0.f,4.f);
+ ImGui::SliderFloat("Peripheral defocus (corner px)",&settings.edgeBlurPx,0.f,4.f);
  ImGui::SliderFloat("Sharpening suppression (EXP)",&settings.sharpSuppression,0.f,1.f,"%.2f");
  ImGui::TextWrapped("Post-process only. Zero disables. Turn HUD preview off to compare.");
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Display lighting",&settings.lighting,0,2);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);
