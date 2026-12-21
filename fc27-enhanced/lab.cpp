@@ -185,6 +185,11 @@ static bool set(Object& o,uint32_t off,unsigned n,uint32_t desired) {
  if(legion_log)fprintf(legion_log,"FB_WRITE object=%llx field=0x%x bytes=%u old=%08x new=%08x\n",(unsigned long long)o.at,off,n,old,desired);
  return true;
 }
+static void forceBlur(unsigned value){
+ Field f{};auto image=(uintptr_t)GetModuleHandleW(nullptr);
+ if(!layoutOk||!noExternal()||!fieldAt(image+0xec0ebc0,f,objectSize)||f.name!="MotionBlurForceOn"||f.off!=0x2b8||f.type!=image+0xc137e20){status="Force blur locked";return;}
+ unsigned n=0;for(auto&o:objects)n+=set(o,f.off,1,value);status="Force blur writes: "+std::to_string(n);
+}
 static void motion(int samples,float scale,int debug){
  if(!layoutOk||!noExternal()){status="Scan settings and close external switch first";return;}
  const auto image=(uintptr_t)GetModuleHandleW(nullptr);
@@ -338,6 +343,11 @@ static void execute(command_queue*q,command_list*c){
   if(s.recordedOn==c&&s.recorded==epoch&&s.queue==q&&s.submitted!=epoch){s.submitted=epoch;++submittedCount;}
  }
 }
+static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t){
+ if(internal||!active.load()||!budget.load()||mark.load()!=1||!t||inputCount.load()>=48)return;
+ std::lock_guard<std::mutex> guard(lock);auto it=lists.find(c);if(it==lists.end()||it->second.ps!=0x7526b5bafb851dd3ULL)return;
+ for(unsigned i=0;i<count&&inputCount.fetch_add(1)<48;i++)if(legion_log)fprintf(legion_log,"A_TABLE param=%u table=%llx layout=%llx\n",first+i,(unsigned long long)t[i].handle,(unsigned long long)layout.handle);
+}
 static void inputs(command_list*c,shader_stage stages,pipeline_layout,uint32_t,const descriptor_table_update& u){
  if(internal||!active.load()||!budget.load()||mark.load()!=1||u.type!=descriptor_type::shader_resource_view||!u.descriptors||inputCount.load()>=48)return;
  std::lock_guard<std::mutex> guard(lock);auto it=lists.find(c);if(it==lists.end()||it->second.ps!=0x7526b5bafb851dd3ULL)return;
@@ -351,7 +361,7 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  if(!l.ps||!l.rt.handle)return false;
  auto* d=c->get_device();if(d->get_api()!=device_api::d3d12)return false;
  auto back=d->get_resource_from_view(l.rt);unsigned m=mark.load();
- if(m && back.handle && !l.inside && budget.load() && l.ps==(m==1?0x7526b5bafb851dd3ULL:0x64d8470e58c0a529ULL)){
+ if(m && back.handle && !l.inside && budget.load() && (m==1?l.ps==0x7526b5bafb851dd3ULL:(l.ps==0x64d8470e58c0a529ULL||l.ps==0x38fd345b1a45dff6ULL))){
  auto td=d->get_resource_desc(back);
  if(td.type==resource_type::texture_2d && td.texture.width==1920 && td.texture.height==1080 && unsigned(td.texture.format)==(m==1?27u:10u)){
  internal=true;
@@ -369,6 +379,7 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  uint64_t key=l.ps^back.handle;
  for(auto k:candidates)if(k==key)return false;
  candidates.push_back(key);
+ if(legion_log&&(unsigned(desc.texture.format)==10||unsigned(desc.texture.format)==34))fprintf(legion_log,"FP_SCAN format=%u ps=%016llx resource=%llx size=%ux%u draw=%u instances=%u\n",unsigned(desc.texture.format),(unsigned long long)l.ps,(unsigned long long)back.handle,desc.texture.width,desc.texture.height,n,instances);
  if(legion_log)fprintf(legion_log,"RT_SCAN ps=%016llx target=%llx %ux%u fmt=%u inside=%u\n",(unsigned long long)l.ps,(unsigned long long)back.handle,unsigned(desc.texture.width),unsigned(desc.texture.height),unsigned(desc.texture.format),unsigned(l.inside));
  }}
  return false; auto i=slots.find(back.handle);if(i==slots.end())return false;
@@ -696,7 +707,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.17 HUD Boundary Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.18 FP16 Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -712,6 +723,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
   if(ImGui::Button("DLSS Balanced##native"))fb::mode(0x402);
   ImGui::SameLine();if(ImGui::Button("DLSS Quality##native"))fb::mode(0x403);
   if(ImGui::Button("DLAA##native"))fb::mode(0x406);
+  if(ImGui::Button("Force blur ON"))fb::forceBlur(1);ImGui::SameLine();if(ImGui::Button("Force blur OFF"))fb::forceBlur(0);
   static float motionScale=1.f;
   ImGui::SliderFloat("Native blur scale",&motionScale,0.f,2.f);
   if(ImGui::Button("Performance 8"))fb::motion(8,motionScale,-1);
@@ -779,7 +791,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.17 HUD Boundary Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.18 FP16 Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
@@ -788,7 +800,7 @@ reshade::register_event<addon_event::bind_pipeline>(bindPS);
  reshade::register_event<addon_event::reset_command_list>(hud::reset);
  reshade::register_event<addon_event::destroy_command_list>(hud::forget);
  reshade::register_event<addon_event::execute_command_list>(hud::execute);
-reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::push_descriptors>(hud::inputs);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
+reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::bind_descriptor_tables>(hud::tables);reshade::register_event<addon_event::push_descriptors>(hud::inputs);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
 reshade::register_event<addon_event::draw_indexed>(traceIndex);reshade::register_event<addon_event::reshade_begin_effects>(begin_effects);
  reshade::register_event<addon_event::destroy_effect_runtime>(destroy_runtime);
  reshade::register_event<addon_event::reshade_present>(present);
