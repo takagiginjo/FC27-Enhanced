@@ -265,6 +265,7 @@ static void ownerTick(){
 // Only snapshot a known swapchain target after a fullscreen draw, outside render passes.
 // At presentation, compare the snapshot with final pixels and preserve changed pixels.
 namespace hud {
+static std::atomic<unsigned> inputCount{0};
 static std::atomic<unsigned> mark{0};
 struct Slot {
  effect_runtime* owner=nullptr; device* dev=nullptr; command_queue* queue=nullptr;
@@ -337,8 +338,14 @@ static void execute(command_queue*q,command_list*c){
   if(s.recordedOn==c&&s.recorded==epoch&&s.queue==q&&s.submitted!=epoch){s.submitted=epoch;++submittedCount;}
  }
 }
+static void inputs(command_list*c,shader_stage stages,pipeline_layout,uint32_t,const descriptor_table_update& u){
+ if(internal||!active.load()||!budget.load()||mark.load()!=1||u.type!=descriptor_type::shader_resource_view||!u.descriptors||inputCount.load()>=48)return;
+ std::lock_guard<std::mutex> guard(lock);auto it=lists.find(c);if(it==lists.end()||it->second.ps!=0x7526b5bafb851dd3ULL)return;
+ auto*d=c->get_device();auto v=static_cast<const resource_view*>(u.descriptors);
+ for(unsigned i=0;i<u.count&&i<16;i++){if(!v[i].handle)continue;auto r=d->get_resource_from_view(v[i]);if(!r.handle)continue;auto desc=d->get_resource_desc(r);if(desc.type==resource_type::texture_2d&&desc.texture.width>=640&&inputCount.fetch_add(1)<48&&legion_log)fprintf(legion_log,"A_SRV binding=%u resource=%llx %ux%u format=%u\n",u.binding+i,(unsigned long long)r.handle,desc.texture.width,desc.texture.height,unsigned(desc.texture.format));}
+}
 static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uint32_t fi,bool indexed,int32_t baseVertex){
- if(internal||!active.load()||instances!=1||(indexed?n!=6:(n!=3&&n!=4&&n!=6)))return false;
+ if(internal||!active.load()||!instances||!n||(mark.load()==1&&(instances!=1||(indexed?n!=6:(n!=3&&n!=4&&n!=6)))))return false;
  std::lock_guard<std::mutex> g(lock);
  auto it=lists.find(c);if(it==lists.end())return false;auto& l=it->second;
  if(!l.ps||!l.rt.handle)return false;
@@ -348,13 +355,13 @@ static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uin
  auto td=d->get_resource_desc(back);
  if(td.type==resource_type::texture_2d && td.texture.width==1920 && td.texture.height==1080 && unsigned(td.texture.format)==(m==1?27u:10u)){
  internal=true;
- if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
+ if(m==2){if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);}
  const float tint[4]={0.8f,0.02f,0.6f,1.f};
  const reshade::api::rect strip{0,0,720,185};
  c->clear_render_target_view(l.rt,tint,1,&strip);
  internal=false;
  if(candidates.empty()){candidates.push_back(l.ps);if(legion_log){fprintf(legion_log,"HUD_MARK mode=%u ps=%016llx\n",m,(unsigned long long)l.ps);fflush(legion_log);}}
- return true;}}
+ return m==2;}}
  if(m)return false;
  if(back.handle && budget.load() && candidates.size()<64){
  auto desc=d->get_resource_desc(back);
@@ -451,6 +458,8 @@ static bool traceIndex(command_list*c,uint32_t n,uint32_t k,uint32_t first,int32
  noteDraw(c,n,k);return hud::draw(c,n,k,first,fi,true,base);
 }
 static bool traceCompute(command_list*c,uint32_t x,uint32_t y,uint32_t z){
+ if(!hud::internal&&hud::active.load()&&hud::budget.load()&&!hud::mark.load()&&x>=40&&y>=20){
+ static std::atomic<unsigned> hits{0};if(hits.fetch_add(1)<128&&legion_log)fprintf(legion_log,"HUD_CS list=%p groups=%u,%u,%u\n",(void*)c,x,y,z);}
  if(hud::internal||!armed.load())return false;
  std::lock_guard<std::mutex> g(traceLock);
  if(armed.load()&&(dispatches++<256||currentPS[uint64_t(c)]==0x599e8946c5916607ULL)&&legion_log)fprintf(legion_log,"CS list=%llx hash=%016llx groups=%u,%u,%u\n",uint64_t(c),currentPS[uint64_t(c)],x,y,z);
@@ -687,7 +696,7 @@ static void present(effect_runtime*r){
  }
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.16 Native Motion Lab | HUD / native settings EXP");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.17 HUD Boundary Lab | HUD / native settings EXP");
  ImGui::Checkbox("Enable graphics effects",&enabled);
  ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
  ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
@@ -735,8 +744,8 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  settings.preview=0;
  if(ImGui::Button("Scan render targets (8 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=0;hud::budget=8;}
  if(!hud::budget.load()){
- if(ImGui::Button("Mark A - RGBA8 (90 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=1;hud::budget=90;}
- if(ImGui::Button("Mark B - FP16 (90 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=2;hud::budget=90;}}
+ if(ImGui::Button("Before A - RGBA8 (90 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::inputCount=0;hud::mark=1;hud::budget=90;}
+ if(ImGui::Button("After B - FP16 (90 frames)")){std::lock_guard<std::mutex> guard(hud::lock);hud::candidates.clear();hud::mark=2;hud::budget=90;}}
  ImGui::TextUnformatted("Passive scan only - no snapshot or draw replay.");
  if(settings.hud>1.5f){
   ImGui::TextWrapped("The first frames teach the capture which queue owns each command list. Compare the captured scene with final output. Changed pixels are protected. If no matching submitted backbuffer snapshot exists, graphics effects are skipped. Verify the preview: green should cover UI, not the pitch.");
@@ -770,7 +779,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.16 Native Motion Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.17 HUD Boundary Lab EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
@@ -779,7 +788,7 @@ reshade::register_event<addon_event::bind_pipeline>(bindPS);
  reshade::register_event<addon_event::reset_command_list>(hud::reset);
  reshade::register_event<addon_event::destroy_command_list>(hud::forget);
  reshade::register_event<addon_event::execute_command_list>(hud::execute);
-reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
+reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::push_descriptors>(hud::inputs);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
 reshade::register_event<addon_event::draw_indexed>(traceIndex);reshade::register_event<addon_event::reshade_begin_effects>(begin_effects);
  reshade::register_event<addon_event::destroy_effect_runtime>(destroy_runtime);
  reshade::register_event<addon_event::reshade_present>(present);
