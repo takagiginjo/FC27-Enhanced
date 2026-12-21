@@ -747,7 +747,9 @@ static void present(effect_runtime*r){
  if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
  std::lock_guard<std::mutex>l(mx);
  hud::active=hud::budget.load()!=0||hud::sceneProbe.load();
- if(hud::active.load() && hud::budget.fetch_sub(1)==1){hud::active=false;if(legion_log){fprintf(legion_log,"RT_SCAN_DONE\n");fflush(legion_log);}}
+ auto remainingScan=hud::budget.load();
+ while(remainingScan && !hud::budget.compare_exchange_weak(remainingScan,remainingScan-1)){}
+ if(remainingScan==1){hud::active=hud::sceneProbe.load();if(legion_log){fprintf(legion_log,"RT_SCAN_DONE\n");fflush(legion_log);}}
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
 }
@@ -829,7 +831,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
   ImGui::SliderFloat("Radar height",&settings.radarHeight,0,.4f);
   ImGui::SliderFloat("Zone feather",&settings.fade,0,.15f);
  }
- hud::active=hud::budget.load()!=0;
+ hud::active=hud::budget.load()!=0||hud::sceneProbe.load();
  if(ImGui::Button("Capture next 3 frames (draw + compute)")){std::lock_guard<std::mutex> g(traceLock);if(!pending)pending=4;}
  if(ImGui::Button("Scan DLSS and sharpening fields"))namesProbe();
  if(ImGui::Button("Check DLSS modules")){const bool sl=GetModuleHandleW(L"sl.interposer.dll")!=nullptr,dl=GetModuleHandleW(L"sl.dlss.dll")!=nullptr,ng=GetModuleHandleW(L"nvngx_dlss.dll")!=nullptr;if(legion_log){fprintf(legion_log,"MODULES interposer=%d sl_dlss=%d nvngx_dlss=%d\n",int(sl),int(dl),int(ng));fflush(legion_log);}}
