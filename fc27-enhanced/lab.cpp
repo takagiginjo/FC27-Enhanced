@@ -343,7 +343,7 @@ static void execute(command_queue*q,command_list*c){
   if(s.recordedOn==c&&s.recorded==epoch&&s.queue==q&&s.submitted!=epoch){s.submitted=epoch;++submittedCount;}
  }
 }
-static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t){
+static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t,uint32_t,const uint32_t*){
  if(internal||!active.load()||!budget.load()||mark.load()!=1||!t||inputCount.load()>=48)return;
  std::lock_guard<std::mutex> guard(lock);auto it=lists.find(c);if(it==lists.end()||it->second.ps!=0x7526b5bafb851dd3ULL)return;
  for(unsigned i=0;i<count&&inputCount.fetch_add(1)<48;i++)if(legion_log)fprintf(legion_log,"A_TABLE param=%u table=%llx layout=%llx\n",first+i,(unsigned long long)t[i].handle,(unsigned long long)layout.handle);
