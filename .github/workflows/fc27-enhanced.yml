@@ -1,0 +1,34 @@
+name: FC27 Enhanced Experimental
+on:
+  push:
+    paths: ['fc27-enhanced/**', '.github/workflows/fc27-enhanced.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git fc27-enhanced/deps/reshade
+      - run: git -C fc27-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+      - run: cmake -S fc27-enhanced -B build-lab -A x64
+      - run: cmake --build build-lab --config Release
+      - name: Validate runtime HLSL
+        shell: pwsh
+        run: |
+          $source = Get-Content fc27-enhanced/lab.cpp -Raw
+          $match = [regex]::Match($source, 'R"HLSL\((?<shader>[\s\S]*?)\)HLSL"')
+          if (!$match.Success) { throw 'Runtime HLSL source not found' }
+          Set-Content -Path build-lab/fc27-runtime.hlsl -Value $match.Groups['shader'].Value -Encoding ascii
+          $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10\bin'
+          $fxc = Get-ChildItem $sdk -Recurse -Filter fxc.exe | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc.exe not found' }
+          & $fxc.FullName /nologo /T vs_5_0 /E VS /Fo build-lab/fc27-vs.cso build-lab/fc27-runtime.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'VS compilation failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PS /Fo build-lab/fc27-ps.cso build-lab/fc27-runtime.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'PS compilation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FC27-Enhanced-v0.12-Experimental
+          path: |
+            build-lab/Release/*.addon64
+          if-no-files-found: error
