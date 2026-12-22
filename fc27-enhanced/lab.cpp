@@ -678,29 +678,31 @@ static void traceRT(command_list*c,uint32_t n,const resource_view*v,resource_vie
  std::lock_guard<std::mutex> g(traceLock);
  if(armed.load()){targets[uint64_t(c)]=(n&&v)?v[0].handle:0;rt29[uint64_t(c)]=(n&&v)?sample29(c,v[0]):Sample29{};depth29[uint64_t(c)]=sample29(c,ds);}
 }
-static void noteDraw(command_list*c,uint32_t n,uint32_t k){
+static int phase30=0;
+static unsigned seq30=0;
+static void noteDraw(command_list*c,uint32_t n,uint32_t k,bool indexed){
  if(hud::internal)return;
  if(armed.load()){std::lock_guard<std::mutex> g(traceLock);if(armed.load()){
- auto id=uint64_t(c);auto h=currentPS[id];if(n<=6){huntHit(h);noteHunter(id,0,0,0);}
+ auto id=uint64_t(c);auto h=currentPS[id];auto t30=rt29[id];if(legion_log&&t30.w>=1280&&t30.h>=720&&seq30<4096)fprintf(legion_log,"BOUNDARY phase=%d seq=%u list=%llx pso=%llx hash=%llx rt=%llx size=%ux%u fmt=%u depth=%llx indexed=%d n=%u inst=%u\n",phase30,seq30++,id,boundHunter[id],h,t30.res,t30.w,t30.h,t30.f,depth29[id].res,int(indexed),n,k);if(n<=6){huntHit(h);noteHunter(id,0,0,0);}
  if(legion_log&&(h==0x05e9b91a3a3efb7aULL||n<=6))fprintf(legion_log,"HUDTRACE draw=%u list=%llx hash=%016llx rtv=%llx n=%u\n",totalHits,id,h,targets[id],n);
  hits[totalHits++%512]={id,h,n,k};}}
 }
 static bool traceDraw(command_list*c,uint32_t n,uint32_t k,uint32_t first,uint32_t fi){
- noteDraw(c,n,k);return hud::draw(c,n,k,first,fi,false,0);
+ noteDraw(c,n,k,false);return hud::draw(c,n,k,first,fi,false,0);
 }
 static bool traceIndex(command_list*c,uint32_t n,uint32_t k,uint32_t first,int32_t base,uint32_t fi){
- noteDraw(c,n,k);return hud::draw(c,n,k,first,fi,true,base);
+ noteDraw(c,n,k,true);return hud::draw(c,n,k,first,fi,true,base);
 }
 static bool traceCompute(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  if(!hud::internal&&hud::active.load()&&hud::budget.load()&&!hud::mark.load()&&x>=40&&y>=20){
  static std::atomic<unsigned> hits{0};if(hits.fetch_add(1)<128&&legion_log)fprintf(legion_log,"HUD_CS list=%p groups=%u,%u,%u\n",(void*)c,x,y,z);}
  if(hud::internal||!armed.load())return false;
  std::lock_guard<std::mutex> g(traceLock);
- if(armed.load())noteHunter(uint64_t(c),x,y,z);if(armed.load()&&x>=16&&y>=9)huntHit(currentPS[uint64_t(c)]);if(armed.load()&&(dispatches++<256||currentPS[uint64_t(c)]==0x599e8946c5916607ULL)&&legion_log)fprintf(legion_log,"CS list=%llx hash=%016llx groups=%u,%u,%u\n",uint64_t(c),currentPS[uint64_t(c)],x,y,z);
+ if(armed.load()&&legion_log&&x>=40&&y>=20&&seq30<4096)fprintf(legion_log,"BOUNDARY phase=%d seq=%u list=%llx cs=%llx groups=%u,%u,%u\n",phase30,seq30++,uint64_t(c),boundHunter[uint64_t(c)],x,y,z);if(armed.load())noteHunter(uint64_t(c),x,y,z);if(armed.load()&&x>=16&&y>=9)huntHit(currentPS[uint64_t(c)]);if(armed.load()&&(dispatches++<256||currentPS[uint64_t(c)]==0x599e8946c5916607ULL)&&legion_log)fprintf(legion_log,"CS list=%llx hash=%016llx groups=%u,%u,%u\n",uint64_t(c),currentPS[uint64_t(c)],x,y,z);
  return false;}
 static void finishTrace(){
  std::lock_guard<std::mutex> g(traceLock);
- if(pending==13){if(legion_log)fprintf(legion_log,"HUNTER label=%d ngx=%p streamline=%p\n",huntMode,GetModuleHandleW(L"nvngx_dlss.dll"),GetModuleHandleW(L"sl.interposer.dll"));if(legion_log)fprintf(legion_log,"HUNTER sl.dlss=%p ngx_core=%p sl.common=%p\n",GetModuleHandleW(L"sl.dlss.dll"),GetModuleHandleW(L"_nvngx.dll"),GetModuleHandleW(L"sl.common.dll"));pending=12;totalHits=dispatches=0;targets.clear();currentPS.clear();boundHunter.clear();rt29.clear();depth29.clear();in29.clear();out29.clear();armed=true;return;}
+ if(pending==13){seq30=0;if(legion_log)fprintf(legion_log,"HUNTER label=%d ngx=%p streamline=%p\n",huntMode,GetModuleHandleW(L"nvngx_dlss.dll"),GetModuleHandleW(L"sl.interposer.dll"));if(legion_log)fprintf(legion_log,"HUNTER sl.dlss=%p ngx_core=%p sl.common=%p\n",GetModuleHandleW(L"sl.dlss.dll"),GetModuleHandleW(L"_nvngx.dll"),GetModuleHandleW(L"sl.common.dll"));pending=12;totalHits=dispatches=0;targets.clear();currentPS.clear();boundHunter.clear();rt29.clear();depth29.clear();in29.clear();out29.clear();armed=true;return;}
  if(pending>0)--pending;
  if(!armed.exchange(false))return;
  if(!legion_log)return;
@@ -925,7 +927,7 @@ static void present(effect_runtime*r){hud::collect(r);
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u site=%c applied=%u fallback=%u\n",frame,unsigned(enabled),'A'+hud::sceneProbeStage.load(),hud::sceneProbeInjected.load(),present_fallbacks);for(int i=0;i<8;i++){auto &s=hud::stats[i];if(s.hits.load())fprintf(legion_log,"SITE %c hits=%u applied=%u skipped=%u\n",'A'+i,s.hits.load(),s.ok.load(),s.skip.load());}fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.29 | Temporal Hunter");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.30 | Temporal Hunter");
  ImGui::TextDisabled("A-H compute. For A compatibility uncheck Exclude swapchain buffers. No Present or GUI fallback.");
  ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);{std::lock_guard<std::mutex> guard(lens::sync);lens::snapshot=settings;}
  ImGui::Separator();ImGui::TextUnformatted("EXPERIMENTAL PRE-HUD INJECTION (offline test only)");
@@ -1011,6 +1013,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  else {
  bool collectNow=collectCode.load();if(ImGui::Checkbox("Cache new shader bytecode",&collectNow)){collectCode.store(collectNow);if(legion_log){fprintf(legion_log,"HUNTER cache=%d\n",int(collectNow));fflush(legion_log);}}
  ImGui::TextUnformatted("Temporal Hunter - select the actual running mode (labels only)");
+ for(int j=1;j<=3;j++){if(ImGui::Button(j==1?"TAA / HUD visible":j==2?"TAA / HUD hidden":"AA off / HUD visible")){std::lock_guard<std::mutex> g(traceLock);if(!pending){phase30=j;huntMode=0;pending=13;}}}
  for(int i=0;i<3;i++){if(i)ImGui::SameLine();if(ImGui::Button(i==0?"Capture TAA":i==1?"Capture DLAA":"Capture DLSS")){std::lock_guard<std::mutex> g(traceLock);if(!pending){huntMode=i;pending=13;if(legion_log){fprintf(legion_log,"HUNTER requested=%d\n",i);fflush(legion_log);}}}}
  {std::lock_guard<std::mutex> g(traceLock);char pathText[4096]={};auto d=huntDir();if(d)WideCharToMultiByte(CP_UTF8,0,d,-1,pathText,4096,nullptr,nullptr);ImGui::TextWrapped("Auto-export: %s",d?pathText:"path unavailable");if(ImGui::Button("Export captured shaders")){std::lock_guard<std::mutex> cache(codeMx);writeHunter();}}
  }
@@ -1031,7 +1034,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.29 Native Scene Compute EXP | no Present fallback\nHUNTER dormant; registration and cache OFF\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.30 Native Scene Compute EXP | no Present fallback\nHUNTER dormant; registration and cache OFF\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
