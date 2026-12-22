@@ -599,6 +599,7 @@ static void ui(){
 } // namespace hud
 
 static std::atomic<unsigned> matched{0},velocitySeen{0};
+static std::atomic<bool> hunterStarted{false};
 static int huntMode=0;
 static std::unordered_map<uint64_t,unsigned> huntMasks;
 static std::unordered_map<uint64_t,std::vector<unsigned char>> huntCode;
@@ -607,12 +608,13 @@ static void huntHit(uint64_t h){
  if(h)huntMasks[h]|=1u<<huntMode;
 }
 static void remember(device*,pipeline_layout,uint32_t n,const pipeline_subobject* sub,pipeline pipe){
+ if(!hunterStarted.load())return;
  for(uint32_t i=0;i<n;i++)if((sub[i].type==pipeline_subobject_type::pixel_shader||sub[i].type==pipeline_subobject_type::compute_shader)&&sub[i].data&&sub[i].count){
  auto &d=*static_cast<const shader_desc*>(sub[i].data);if(!d.code||!d.code_size)return;
  uint64_t h=14695981039346656037ull;for(size_t j=0;j<d.code_size;j++)h=(h^static_cast<const unsigned char*>(d.code)[j])*1099511628211ull;
  std::lock_guard<std::mutex> g(traceLock);if(huntBytes+d.code_size<=64ull*1024*1024 && !huntCode.count(h)){auto b=static_cast<const unsigned char*>(d.code);huntCode[h].assign(b,b+d.code_size);huntBytes+=d.code_size;}
 if(h==0x599e8946c5916607ULL)++velocitySeen;if(h==0x05e9b91a3a3efb7aULL&&++matched==1&&legion_log){fprintf(legion_log,"SCENE original pipeline initialized; no replacement\n");fflush(legion_log);}hashes[pipe.handle]=h;return;}}
-static void forgetPipe(device*,pipeline p){std::lock_guard<std::mutex> g(traceLock);hashes.erase(p.handle);}
+static void forgetPipe(device*,pipeline p){if(!hunterStarted.load())return;std::lock_guard<std::mutex> g(traceLock);hashes.erase(p.handle);}
 static int pending=0;static unsigned dispatches=0;
 struct Hit{uint64_t list,ps;uint32_t count,instances;};
 static Hit hits[512];static unsigned totalHits;
@@ -880,7 +882,7 @@ static void present(effect_runtime*r){hud::collect(r);
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u site=%c applied=%u fallback=%u\n",frame,unsigned(enabled),'A'+hud::sceneProbeStage.load(),hud::sceneProbeInjected.load(),present_fallbacks);for(int i=0;i<8;i++){auto &s=hud::stats[i];if(s.hits.load())fprintf(legion_log,"SITE %c hits=%u applied=%u skipped=%u\n",'A'+i,s.hits.load(),s.ok.load(),s.skip.load());}fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.24 | Temporal Hunter");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.25 | Temporal Hunter");
  ImGui::TextDisabled("A-H compute. For A compatibility uncheck Exclude swapchain buffers. No Present or GUI fallback.");
  ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);{std::lock_guard<std::mutex> guard(lens::sync);lens::snapshot=settings;}
  ImGui::Separator();ImGui::TextUnformatted("EXPERIMENTAL PRE-HUD INJECTION (offline test only)");
@@ -961,9 +963,12 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
   ImGui::SliderFloat("Zone feather",&settings.fade,0,.15f);
  }
  hud::active=hud::budget.load()!=0||hud::sceneProbe.load();
+ if(!hunterStarted.load()){if(ImGui::Button("Start Temporal Hunter"))hunterStarted.store(true);}
+ else {
  ImGui::TextUnformatted("Temporal Hunter - select the actual running mode (labels only)");
  for(int i=0;i<3;i++){if(i)ImGui::SameLine();if(ImGui::Button(i==0?"Capture TAA":i==1?"Capture DLAA":"Capture DLSS")){std::lock_guard<std::mutex> g(traceLock);if(!pending){huntMode=i;for(auto&a:huntMasks)a.second&=~(1u<<i);pending=4;}}}
  if(ImGui::Button("Export captured shaders")){std::lock_guard<std::mutex> g(traceLock);CreateDirectoryA("FC27-Hunter",nullptr);unsigned written=0;for(auto&a:huntMasks){auto it=huntCode.find(a.first);if(!a.second||it==huntCode.end())continue;char name[120];sprintf_s(name,"FC27-Hunter\\%016llx.bin",a.first);FILE*f=nullptr;if(!fopen_s(&f,name,"wb")&&f){if(fwrite(it->second.data(),1,it->second.size(),f)==it->second.size())++written;fclose(f);}}if(legion_log){fprintf(legion_log,"HUNTER exported=%u\n",written);fflush(legion_log);}}
+ }
  if(ImGui::Button("Scan DLSS and sharpening fields"))namesProbe();
  if(ImGui::Button("Check DLSS modules")){const bool sl=GetModuleHandleW(L"sl.interposer.dll")!=nullptr,dl=GetModuleHandleW(L"sl.dlss.dll")!=nullptr,ng=GetModuleHandleW(L"nvngx_dlss.dll")!=nullptr;if(legion_log){fprintf(legion_log,"MODULES interposer=%d sl_dlss=%d nvngx_dlss=%d\n",int(sl),int(dl),int(ng));fflush(legion_log);}}
  if(ImGui::Button("Reset color"))settings=GraphicsSettings{};
@@ -981,7 +986,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.24 Native Scene Compute EXP | no Present fallback\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.25 Native Scene Compute EXP | no Present fallback\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
