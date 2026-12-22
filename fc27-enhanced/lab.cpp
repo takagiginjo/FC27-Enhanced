@@ -1033,40 +1033,55 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 }
 
 namespace recovery {
-static std::atomic<unsigned> phase{0}, count{0};
-static std::atomic<unsigned> events[4096]{};
-static void record(unsigned v){
+struct Row {char type;uintptr_t list;uint64_t id,hash;unsigned x,y,z;};
+static Row rows[16384];
+static unsigned used=0,lost=0;
+static std::mutex guard;
+static std::atomic<int> phase{0};
+static void logrow(char type,command_list*c,uint64_t id=0,unsigned x=0,unsigned y=0,unsigned z=0){
  if(phase.load()!=2)return;
- unsigned n=count.fetch_add(1); if(n<4096)events[n]=v;
+ std::lock_guard<std::mutex> l(guard);
+ if(phase.load()!=2)return;
+ if(used>=16384){++lost;return;}
+ uint64_t h=0;
+ if(type=='B'){std::lock_guard<std::mutex> r(registryMx);auto it=hashes.find(id);if(it!=hashes.end())h=it->second;}
+ rows[used++]={type,reinterpret_cast<uintptr_t>(c),id,h,x,y,z};
 }
-static bool draw(command_list*,uint32_t n,uint32_t,uint32_t,uint32_t){record(n&0xfffffff);return false;}
-static bool idx(command_list*,uint32_t n,uint32_t,uint32_t,int32_t,uint32_t){record(0x10000000u|(n&0xfffffff));return false;}
-static bool cs(command_list*,uint32_t x,uint32_t y,uint32_t){record(0x20000000u|((x&16383)<<14)|(y&16383));return false;}
+static void bound(command_list*c,pipeline_stage st,pipeline p){logrow('B',c,p.handle,unsigned(st));}
+static void rt(command_list*c,uint32_t n,const resource_view*v,resource_view){if(phase.load()==2)logrow('R',c,n&&v?v[0].handle:0,n);}
+static void submit(command_queue*q,command_list*c){logrow('Q',c,reinterpret_cast<uintptr_t>(q));}
+static void clearlist(command_list*c){logrow('X',c);}
+static bool draw(command_list*c,uint32_t n,uint32_t k,uint32_t,uint32_t){logrow('D',c,0,n,k);return false;}
+static bool idx(command_list*c,uint32_t n,uint32_t k,uint32_t,int32_t,uint32_t){logrow('I',c,0,n,k);return false;}
+static bool cs(command_list*c,uint32_t x,uint32_t y,uint32_t z){logrow('C',c,0,x,y,z);return false;}
 static void ui(effect_runtime*){
- ImGui::TextUnformatted("FC27 v0.31 Recovery | passive sequence only");
- if(!phase.load()&&ImGui::Button("Capture next frame (once)"))phase.store(1);
- if(phase.load()==3)ImGui::TextUnformatted("Captured - restart for another capture");
+ ImGui::TextUnformatted("FC27 v0.32 | TAA / pre-HUD");
+ if(!hunterStarted.load()&&ImGui::Button("Track new shader hashes"))hunterStarted.store(true);
+ if(!phase.load()&&ImGui::Button("Capture next frame"))phase.store(1);
+ ImGui::Text("Hashes %s | phase %d",hunterStarted.load()?"on":"off",phase.load());
 }
 static void tick(effect_runtime*){
- if(phase.load()==1){phase.store(2);return;}
- if(phase.load()!=2)return;
- phase.store(3);
+ if(!phase.load())return;
+ std::lock_guard<std::mutex> l(guard);
+ if(phase.load()==1){used=lost=0;phase.store(2);return;}
+ phase.store(0);
  if(!legion_log)return;
- unsigned total=count.load();
- fprintf(legion_log,"Sequence total=%u (D draw, I indexed, C compute XY)\n",total);
- for(unsigned i=0;i<total&&i<4096;i++){
- unsigned v=events[i].load();
- if(v>>28==2)fprintf(legion_log,"C %u %u\n",(v>>14)&16383,v&16383);
- else fprintf(legion_log,"%c %u\n",v>>28?'I':'D',v&0xfffffff);
- }
+ fprintf(legion_log,"Capture rows=%u dropped=%u | type list id hash x y z\n",used,lost);
+ for(unsigned i=0;i<used;i++){auto &r=rows[i];fprintf(legion_log,"%c %llx %llx %016llx %u %u %u\n",r.type,(unsigned long long)r.list,(unsigned long long)r.id,(unsigned long long)r.hash,r.x,r.y,r.z);}
  fflush(legion_log);
 }
 }
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.31 Recovery | no Present fallback\nLegacy hooks OFF; passive sequence idle\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.32 TAA / pre-HUD | no Present fallback\nMetadata trace idle; shader hashes opt-in\n");fflush(legion_log);}
  using reshade::addon_event;
+ reshade::register_event<addon_event::init_pipeline>(remember);
+ reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
+ reshade::register_event<addon_event::bind_pipeline>(recovery::bound);
+ reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(recovery::rt);
+ reshade::register_event<addon_event::execute_command_list>(recovery::submit);
+ reshade::register_event<addon_event::reset_command_list>(recovery::clearlist);
  reshade::register_event<addon_event::draw>(recovery::draw);
  reshade::register_event<addon_event::draw_indexed>(recovery::idx);
  reshade::register_event<addon_event::dispatch>(recovery::cs);
