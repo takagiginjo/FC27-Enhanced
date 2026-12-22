@@ -1,4 +1,4 @@
-name: FC27 Enhanced Experimental v0.26
+name: FC27 Enhanced Experimental v0.27
 on:
   push:
     paths: ['fc27-enhanced/**', '.github/workflows/fc27-enhanced.yml']
@@ -34,7 +34,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Lens shader failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v0.26-TemporalHunter
+          name: FC27-Enhanced-v0.27-TemporalHunter
           path: |
             build-lab/Release/*.addon64
           if-no-files-found: error
