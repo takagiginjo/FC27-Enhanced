@@ -623,13 +623,37 @@ static int pending=0;static unsigned dispatches=0;
 struct Hit{uint64_t list,ps;uint32_t count,instances;};
 static Hit hits[512];static unsigned totalHits;
 static std::unordered_map<uint64_t,uint64_t> currentPS;
+static std::unordered_map<uint64_t,uint64_t> boundHunter;
+static std::unordered_map<uint64_t,unsigned> seenHunter;
+static void noteHunter(uint64_t id,unsigned x,unsigned y,unsigned z){
+ auto p=boundHunter[id];if(!p)return;auto &mask=seenHunter[p];unsigned bit=1u<<huntMode;
+ if(!(mask&bit)){mask|=bit;if(legion_log)fprintf(legion_log,"PSO handle=%016llx hash=%016llx mask=%u firstXYZ=%u,%u,%u\n",p,currentPS[id],mask,x,y,z);}
+}
+static const wchar_t* huntDir(){
+ static wchar_t dir[1024]={};if(!dir[0]){
+ HMODULE mod=nullptr;wchar_t buf[1024]={};
+ if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(&dir[0]),&mod))return nullptr;
+ DWORD n=GetModuleFileNameW(mod,buf,1024);if(!n||n>=990){SetLastError(ERROR_BAD_PATHNAME);return nullptr;}
+ auto slash=wcsrchr(buf,L'\\');if(!slash){SetLastError(ERROR_BAD_PATHNAME);return nullptr;}*slash=0;swprintf_s(dir,L"%ls\\FC27-Hunter",buf);}
+ return dir;
+}
+static void writeHunter(){
+ auto d=huntDir();DWORD err=0;unsigned written=0;
+ if(!d)err=GetLastError();else if(!CreateDirectoryW(d,nullptr)){err=GetLastError();if(err==ERROR_ALREADY_EXISTS)err=0;}
+ if(!err)for(auto &a:huntMasks){auto it=huntCode.find(a.first);if(it==huntCode.end()||!a.second)continue;
+ wchar_t file[1100];swprintf_s(file,L"%ls\\%016llx.bin",d,a.first);
+ HANDLE f=CreateFileW(file,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);DWORD e=0,w=0;
+ if(f==INVALID_HANDLE_VALUE)e=GetLastError();else{if(!WriteFile(f,it->second.data(),DWORD(it->second.size()),&w,nullptr))e=GetLastError();else if(w!=it->second.size())e=ERROR_WRITE_FAULT;if(!CloseHandle(f)&&!e)e=GetLastError();}
+ if(!e)++written;else err=e;if(legion_log)fprintf(legion_log,"EXPORT hash=%016llx bytes=%lu winerr=%lu\n",a.first,w,e);}
+ if(legion_log){fprintf(legion_log,"EXPORT written=%u candidates=%zu winerr=%lu dir=%ls\n",written,huntMasks.size(),err,d?d:L"?");fflush(legion_log);}
+}
 static void bindPS(command_list*c,pipeline_stage stages,pipeline p){
  if(!hud::internal){std::lock_guard<std::mutex> g(lens::sync);auto &tr=lens::tracks[c];if(unsigned(stages)&unsigned(pipeline_stage::pixel_shader))tr.pso=p.handle;else if(unsigned(stages)&unsigned(pipeline_stage::compute_shader))tr.pso=0;}
  if(hud::internal||(!armed.load()&&!hud::active.load())||!(unsigned(stages)&(unsigned(pipeline_stage::pixel_shader)|unsigned(pipeline_stage::compute_shader))))return;
  uint64_t hash=0;{
  {std::lock_guard<std::mutex> reg(registryMx);auto it=hashes.find(p.handle);hash=it==hashes.end()?0:it->second;}
  std::lock_guard<std::mutex> g(traceLock);
- if(armed.load())currentPS[uint64_t(c)]=hash;}
+ if(armed.load()){currentPS[uint64_t(c)]=hash;boundHunter[uint64_t(c)]=p.handle;}}
  if(unsigned(stages)&unsigned(pipeline_stage::pixel_shader))hud::bind(c,hash);
 }
 static std::unordered_map<uint64_t,uint64_t> targets;
@@ -643,7 +667,7 @@ static void traceRT(command_list*c,uint32_t n,const resource_view*v,resource_vie
 static void noteDraw(command_list*c,uint32_t n,uint32_t k){
  if(hud::internal)return;
  if(armed.load()){std::lock_guard<std::mutex> g(traceLock);if(armed.load()){
- auto id=uint64_t(c);auto h=currentPS[id];if(n<=6)huntHit(h);
+ auto id=uint64_t(c);auto h=currentPS[id];if(n<=6){huntHit(h);noteHunter(id,0,0,0);}
  if(legion_log&&(h==0x05e9b91a3a3efb7aULL||n<=6))fprintf(legion_log,"HUDTRACE draw=%u list=%llx hash=%016llx rtv=%llx n=%u\n",totalHits,id,h,targets[id],n);
  hits[totalHits++%512]={id,h,n,k};}}
 }
@@ -658,19 +682,19 @@ static bool traceCompute(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  static std::atomic<unsigned> hits{0};if(hits.fetch_add(1)<128&&legion_log)fprintf(legion_log,"HUD_CS list=%p groups=%u,%u,%u\n",(void*)c,x,y,z);}
  if(hud::internal||!armed.load())return false;
  std::lock_guard<std::mutex> g(traceLock);
- if(armed.load()&&x>=16&&y>=9)huntHit(currentPS[uint64_t(c)]);if(armed.load()&&(dispatches++<256||currentPS[uint64_t(c)]==0x599e8946c5916607ULL)&&legion_log)fprintf(legion_log,"CS list=%llx hash=%016llx groups=%u,%u,%u\n",uint64_t(c),currentPS[uint64_t(c)],x,y,z);
+ if(armed.load())noteHunter(uint64_t(c),x,y,z);if(armed.load()&&x>=16&&y>=9)huntHit(currentPS[uint64_t(c)]);if(armed.load()&&(dispatches++<256||currentPS[uint64_t(c)]==0x599e8946c5916607ULL)&&legion_log)fprintf(legion_log,"CS list=%llx hash=%016llx groups=%u,%u,%u\n",uint64_t(c),currentPS[uint64_t(c)],x,y,z);
  return false;}
 static void finishTrace(){
  std::lock_guard<std::mutex> g(traceLock);
- if(pending==13){if(legion_log)fprintf(legion_log,"HUNTER label=%d ngx=%p streamline=%p\n",huntMode,GetModuleHandleW(L"nvngx_dlss.dll"),GetModuleHandleW(L"sl.interposer.dll"));if(legion_log)fprintf(legion_log,"HUNTER sl.dlss=%p ngx_core=%p sl.common=%p\n",GetModuleHandleW(L"sl.dlss.dll"),GetModuleHandleW(L"_nvngx.dll"),GetModuleHandleW(L"sl.common.dll"));pending=12;totalHits=dispatches=0;targets.clear();currentPS.clear();armed=true;return;}
+ if(pending==13){if(legion_log)fprintf(legion_log,"HUNTER label=%d ngx=%p streamline=%p\n",huntMode,GetModuleHandleW(L"nvngx_dlss.dll"),GetModuleHandleW(L"sl.interposer.dll"));if(legion_log)fprintf(legion_log,"HUNTER sl.dlss=%p ngx_core=%p sl.common=%p\n",GetModuleHandleW(L"sl.dlss.dll"),GetModuleHandleW(L"_nvngx.dll"),GetModuleHandleW(L"sl.common.dll"));pending=12;totalHits=dispatches=0;targets.clear();currentPS.clear();boundHunter.clear();armed=true;return;}
  if(pending>0)--pending;
  if(!armed.exchange(false))return;
  if(!legion_log)return;
  fprintf(legion_log,"TRACE draws=%u recording order only\n",totalHits);
  for(unsigned i=totalHits>512?totalHits-512:0;i<totalHits;i++){auto &h=hits[i%512];fprintf(legion_log,"%u list=%llx ps=%016llx count=%u instances=%u\n",i,h.list,h.ps,h.count,h.instances);}
  fprintf(legion_log,"DISPATCHES %u remaining=%d\n",dispatches,pending);fflush(legion_log);
- if(!pending){std::lock_guard<std::mutex> cache(codeMx);for(auto &a:huntMasks)fprintf(legion_log,"HUNTER hash=%016llx mask=%u cached=%d\n",a.first,a.second,int(huntCode.count(a.first)));fflush(legion_log);}
- if(pending){targets.clear();currentPS.clear();totalHits=dispatches=0;armed=true;}}
+ if(!pending){std::lock_guard<std::mutex> cache(codeMx);writeHunter();for(auto &a:huntMasks)fprintf(legion_log,"HUNTER hash=%016llx mask=%u cached=%d\n",a.first,a.second,int(huntCode.count(a.first)));fflush(legion_log);}
+ if(pending){targets.clear();currentPS.clear();boundHunter.clear();totalHits=dispatches=0;armed=true;}}
 static void namesProbe(){
  if(!legion_log)return;
  auto base=(unsigned char*)GetModuleHandleW(nullptr);
@@ -887,7 +911,7 @@ static void present(effect_runtime*r){hud::collect(r);
  fb::tick();fb::ownerTick();
  finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u site=%c applied=%u fallback=%u\n",frame,unsigned(enabled),'A'+hud::sceneProbeStage.load(),hud::sceneProbeInjected.load(),present_fallbacks);for(int i=0;i<8;i++){auto &s=hud::stats[i];if(s.hits.load())fprintf(legion_log,"SITE %c hits=%u applied=%u skipped=%u\n",'A'+i,s.hits.load(),s.ok.load(),s.skip.load());}fflush(legion_log);}
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.27 | Temporal Hunter");
+static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.28 | Temporal Hunter");
  ImGui::TextDisabled("A-H compute. For A compatibility uncheck Exclude swapchain buffers. No Present or GUI fallback.");
  ImGui::Checkbox("Enable graphics controls (no fallback)",&enabled);{std::lock_guard<std::mutex> guard(lens::sync);lens::snapshot=settings;}
  ImGui::Separator();ImGui::TextUnformatted("EXPERIMENTAL PRE-HUD INJECTION (offline test only)");
@@ -974,7 +998,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  bool collectNow=collectCode.load();if(ImGui::Checkbox("Cache new shader bytecode",&collectNow)){collectCode.store(collectNow);if(legion_log){fprintf(legion_log,"HUNTER cache=%d\n",int(collectNow));fflush(legion_log);}}
  ImGui::TextUnformatted("Temporal Hunter - select the actual running mode (labels only)");
  for(int i=0;i<3;i++){if(i)ImGui::SameLine();if(ImGui::Button(i==0?"Capture TAA":i==1?"Capture DLAA":"Capture DLSS")){std::lock_guard<std::mutex> g(traceLock);if(!pending){huntMode=i;pending=13;if(legion_log){fprintf(legion_log,"HUNTER requested=%d\n",i);fflush(legion_log);}}}}
- if(ImGui::Button("Export captured shaders")){std::lock_guard<std::mutex> g(traceLock);std::lock_guard<std::mutex> cache(codeMx);CreateDirectoryA("FC27-Hunter",nullptr);unsigned written=0;for(auto&a:huntMasks){auto it=huntCode.find(a.first);if(!a.second||it==huntCode.end())continue;char name[120];sprintf_s(name,"FC27-Hunter\\%016llx.bin",a.first);FILE*f=nullptr;if(!fopen_s(&f,name,"wb")&&f){if(fwrite(it->second.data(),1,it->second.size(),f)==it->second.size())++written;fclose(f);}}if(legion_log){fprintf(legion_log,"HUNTER exported=%u\n",written);fflush(legion_log);}}
+ {std::lock_guard<std::mutex> g(traceLock);char pathText[4096]={};auto d=huntDir();if(d)WideCharToMultiByte(CP_UTF8,0,d,-1,pathText,4096,nullptr,nullptr);ImGui::TextWrapped("Auto-export: %s",d?pathText:"path unavailable");if(ImGui::Button("Export captured shaders")){std::lock_guard<std::mutex> cache(codeMx);writeHunter();}}
  }
  if(ImGui::Button("Scan DLSS and sharpening fields"))namesProbe();
  if(ImGui::Button("Check DLSS modules")){const bool sl=GetModuleHandleW(L"sl.interposer.dll")!=nullptr,dl=GetModuleHandleW(L"sl.dlss.dll")!=nullptr,ng=GetModuleHandleW(L"nvngx_dlss.dll")!=nullptr;if(legion_log){fprintf(legion_log,"MODULES interposer=%d sl_dlss=%d nvngx_dlss=%d\n",int(sl),int(dl),int(ng));fflush(legion_log);}}
@@ -993,7 +1017,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.27 Native Scene Compute EXP | no Present fallback\nHUNTER dormant; registration and cache OFF\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.28 Native Scene Compute EXP | no Present fallback\nHUNTER dormant; registration and cache OFF\n");fflush(legion_log);}
  using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
 reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
 reshade::register_event<addon_event::bind_pipeline>(bindPS);
