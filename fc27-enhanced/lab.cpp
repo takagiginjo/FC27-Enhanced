@@ -1031,23 +1031,46 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Display lighting",&settings.lighting,0,2);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);
  ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
 }
+
+namespace recovery {
+static std::atomic<unsigned> phase{0}, count{0};
+static std::atomic<unsigned> events[4096]{};
+static void record(unsigned v){
+ if(phase.load()!=2)return;
+ unsigned n=count.fetch_add(1); if(n<4096)events[n]=v;
+}
+static bool draw(command_list*,uint32_t n,uint32_t,uint32_t,uint32_t){record(n&0xfffffff);return false;}
+static bool idx(command_list*,uint32_t n,uint32_t,uint32_t,int32_t,uint32_t){record(0x10000000u|(n&0xfffffff));return false;}
+static bool cs(command_list*,uint32_t x,uint32_t y,uint32_t){record(0x20000000u|((x&16383)<<14)|(y&16383));return false;}
+static void ui(effect_runtime*){
+ ImGui::TextUnformatted("FC27 v0.31 Recovery | passive sequence only");
+ if(!phase.load()&&ImGui::Button("Capture next frame (once)"))phase.store(1);
+ if(phase.load()==3)ImGui::TextUnformatted("Captured - restart for another capture");
+}
+static void tick(effect_runtime*){
+ if(phase.load()==1){phase.store(2);return;}
+ if(phase.load()!=2)return;
+ phase.store(3);
+ if(!legion_log)return;
+ unsigned total=count.load();
+ fprintf(legion_log,"Sequence total=%u (D draw, I indexed, C compute XY)\n",total);
+ for(unsigned i=0;i<total&&i<4096;i++){
+ unsigned v=events[i].load();
+ if(v>>28==2)fprintf(legion_log,"C %u %u\n",(v>>14)&16383,v&16383);
+ else fprintf(legion_log,"%c %u\n",v>>28?'I':'D',v&0xfffffff);
+ }
+ fflush(legion_log);
+}
+}
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.30 Native Scene Compute EXP | no Present fallback\nHUNTER dormant; registration and cache OFF\n");fflush(legion_log);}
- using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
-reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
-reshade::register_event<addon_event::bind_pipeline>(bindPS);
- reshade::register_event<addon_event::begin_render_pass>(hud::begin);
- reshade::register_event<addon_event::end_render_pass>(hud::end);
- reshade::register_event<addon_event::push_constants>(lens::constants);reshade::register_event<addon_event::destroy_device>(lens::release);
- reshade::register_event<addon_event::reset_command_list>(hud::reset);
- reshade::register_event<addon_event::destroy_command_list>(hud::forget);
- reshade::register_event<addon_event::execute_command_list>(hud::execute);
-reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::bind_descriptor_tables>(hud::tables);reshade::register_event<addon_event::push_descriptors>(hud::inputs);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
-reshade::register_event<addon_event::draw_indexed>(traceIndex); // No reshade_begin_effects: probe game draw sites only.
- reshade::register_event<addon_event::destroy_effect_runtime>(destroy_runtime);
- reshade::register_event<addon_event::reshade_present>(present);
- reshade::register_overlay("FC27 Enhanced",overlay); // No pre-GUI fallback.
- }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",overlay);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.31 Recovery | no Present fallback\nLegacy hooks OFF; passive sequence idle\n");fflush(legion_log);}
+ using reshade::addon_event;
+ reshade::register_event<addon_event::draw>(recovery::draw);
+ reshade::register_event<addon_event::draw_indexed>(recovery::idx);
+ reshade::register_event<addon_event::dispatch>(recovery::cs);
+ reshade::register_event<addon_event::reshade_present>(recovery::tick);
+ reshade::register_overlay("FC27 Enhanced",recovery::ui);
+ }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",recovery::ui);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
 }
