@@ -1,4 +1,4 @@
-name: Minimal Hunter 0.34
+name: Targeted Hunter 0.35
 on:
   push:
     branches: [experiment/v0.32-probes]
@@ -13,6 +13,6 @@ jobs:
       - run: cmake --build build-lab --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Minimal-Hunter-034
+          name: FC27-Targeted-Hunter-035
           path: build-lab/Release/FC27-Enhanced.addon64
           if-no-files-found: error
