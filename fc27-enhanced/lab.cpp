@@ -3,142 +3,306 @@
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
-#include <cstdio>
-#include <mutex>
-#include <unordered_map>
-#include <string>
-#include <d3dcompiler.h>
 #include <d3d12.h>
+#include <dxcapi.h>
 #include <wrl/client.h>
-#include <cstring>
+#include <array>
 #include <vector>
+#include <string>
+#include <unordered_map>
+#include <shared_mutex>
+#include <mutex>
+#include <atomic>
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+#include "shaders.hpp"
+
 using namespace reshade::api;
-
-#include <atomic>
+using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="Resource Hunter v0.40";
-static FILE* legion_log=nullptr;
-static std::vector<unsigned char> replacement;
-static uint64_t fingerprint(const void*p,size_t n){uint64_t h=14695981039346656037ull;auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}return h;}
-static bool replace_color(device*d,pipeline_layout,uint32_t n,const pipeline_subobject* sub){
- if(d->get_api()!=device_api::d3d12||replacement.empty())return false;
- bool changed=false;
- for(uint32_t i=0;i<n;i++)if(sub[i].type==pipeline_subobject_type::compute_shader&&sub[i].count==1&&sub[i].data){
- auto *a=const_cast<shader_desc*>(static_cast<const shader_desc*>(sub[i].data));
- if(a->code&&fingerprint(a->code,a->code_size)==0xac319e858ba8b443ull){a->code=replacement.data();a->code_size=replacement.size();changed=true;if(legion_log){fprintf(legion_log,"COLOR replacement ac319e858ba8b443 applied\n");fflush(legion_log);}}
- }return changed;
-}
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.44 - native scene graphics";
+namespace {
+constexpr uint64_t color_hash=0xac319e858ba8b443ull;
+constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
+constexpr uint64_t rgb_hash=0x64d8470e58c0a529ull;
+constexpr size_t limit_per_device=512;
+using Bytes=std::vector<unsigned char>;
+using Values=std::array<int,7>; // 100 units per slider value
+constexpr Values neutral={0,100,100,0,0,0,0};
+constexpr Values preset={0,100,100,22,35,35,0};
+constexpr const wchar_t *keys[]={L"Exposure",L"Saturation",L"Contrast",L"Vignette",L"Defocus",L"CA",L"Tonemap"};
+constexpr const wchar_t *defines[]={L"EXPOSURE_I",L"SATURATION_I",L"CONTRAST_I",L"VIGNETTE_I",L"DEFOCUS_I",L"CA_I",L"TONEMAP_I"};
+constexpr int mins[]={-200,0,0,0,0,0,0};
+constexpr int maxs[]={200,200,200,100,250,250,100};
 
-namespace recovery {
-struct Row {char type;uintptr_t list;uint64_t id;unsigned x,y,z;};
-static Row rows[65536];
-static unsigned used=0;
-static std::mutex lockRows;
-static std::atomic<int> phase{0};
-static bool installed=false;
-static int target=0; static bool experimental=false; static unsigned matches=0;
-static void note(const char* msg){
-SYSTEMTIME t;GetLocalTime(&t);
-if(legion_log){fprintf(legion_log,"%02u:%02u:%02u.%03u %s\n",t.wHour,t.wMinute,t.wSecond,t.wMilliseconds,msg);fflush(legion_log);}}
-static void logrow(char type,command_list*c,uint64_t id,unsigned x=0,unsigned y=0,unsigned z=0){
-if(phase.load()!=2)return;
-std::lock_guard<std::mutex> guard(lockRows);
-if(phase.load()==2&&used<65536)rows[used++]={type,reinterpret_cast<uintptr_t>(c),id,x,y,z};}
-static void bound(command_list*c,pipeline_stage stage,pipeline p){logrow('B',c,p.handle,unsigned(stage));}
-static bool draw(command_list*c,uint32_t n,uint32_t k,uint32_t,uint32_t){logrow('D',c,0,n,k);return false;}
-static bool idx(command_list*c,uint32_t n,uint32_t k,uint32_t,int32_t,uint32_t){logrow('I',c,0,n,k);return false;}
-static bool cs(command_list*c,uint32_t x,uint32_t y,uint32_t z){logrow('C',c,0,x,y,z);return false;}
-static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t,uint32_t,const uint32_t*){
-if(phase.load()!=2||!t)return;
-for(unsigned i=0;i<count&&i<16;i++)logrow('T',c,t[i].handle,first+i,unsigned(stages),count);}
-static void targets(command_list*c,uint32_t n,const resource_view*v,resource_view depth){
-if(phase.load()!=2)return;
-logrow('R',c,n&&v?v[0].handle:0,n);}
-static void resetcmd(command_list*c){logrow('X',c,0);}
-static effect_runtime* owner=nullptr;
-static void submit(command_queue*q,command_list*c){logrow('Q',c,uintptr_t(q));}
-struct Meta{uint64_t a,b;unsigned x,y,n,k,w,h,fmt;};
-static Meta meta[131072], copyMeta[131072];static unsigned nm=0,nc=0;static bool clipped=false,copyClipped=false;
-struct Info{uint64_t res;unsigned w,h,fmt;}; static std::unordered_map<uint64_t,Info> info;
-static bool updates(device*d,unsigned n,const descriptor_table_update*u){
-if(phase!=2||!u)return false;
-std::lock_guard<std::mutex> g(lockRows);if(phase!=2)return false;
-if(n>512)clipped=true;
-for(unsigned i=0;i<n&&i<512;i++){
-auto &v=u[i];if(!v.descriptors||(v.type!=descriptor_type::shader_resource_view&&v.type!=descriptor_type::unordered_access_view))continue;
-if(v.count>32)clipped=true;
-for(unsigned j=0;j<v.count&&j<32;j++){
-if(nm>=131072){clipped=true;return false;}
-auto view=static_cast<const resource_view*>(v.descriptors)[j];
-auto&m=meta[nm++];m={v.table.handle,view.handle,v.binding+j,v.array_offset,used,unsigned(v.type),0,0,0};
-if(view.handle){auto it=info.find(view.handle);if(it==info.end()&&info.size()<16384){Info a{};auto res=d->get_resource_from_view(view);a.res=res.handle;if(res.handle){auto desc=d->get_resource_desc(res);if(desc.type==resource_type::texture_2d){a.w=desc.texture.width;a.h=desc.texture.height;a.fmt=unsigned(desc.texture.format);}}it=info.emplace(view.handle,a).first;}if(it!=info.end()){m.w=it->second.w;m.h=it->second.h;m.fmt=it->second.fmt;}}
-}}return false;}
-static bool copies(device*d,unsigned n,const descriptor_table_copy*v){
-if(phase!=2||!v)return false;
-std::lock_guard<std::mutex> g(lockRows);if(phase!=2)return false;
-if(n>512)copyClipped=true;
-for(unsigned i=0;i<n&&i<512;i++){if(nc>=131072){copyClipped=true;break;}auto&t=v[i];descriptor_heap sh{},dh{};uint32_t so=0,doff=0;d->get_descriptor_heap_offset(t.source_table,t.source_binding,t.source_array_offset,&sh,&so);d->get_descriptor_heap_offset(t.dest_table,t.dest_binding,t.dest_array_offset,&dh,&doff);if(nc<131072){copyMeta[nc++]={sh.handle,dh.handle,so,doff,used,0,t.count,0,0};}if(nc>=131072){copyClipped=true;break;}copyMeta[nc++]={t.source_table.handle,t.dest_table.handle,t.source_binding,t.dest_binding,used,0,t.count,t.source_array_offset,t.dest_array_offset};}return false;}
-static void report(){
-struct State{uint64_t cp=0,p=0,rt=0,cs[16]={},ps[16]={};};
-std::unordered_map<uintptr_t,State> states;
-for(unsigned i=0;i<used;i++){
-auto&r=rows[i];auto&s=states[r.list];
-if(r.type=='X')s=State{};
-if(r.type=='B'){if(r.x&0x800)s.cp=r.id;if(r.x&0x80)s.p=r.id;}
-if(r.type=='R')s.rt=r.id;
-if(r.type=='T'&&r.x<16){
-if(r.y&unsigned(shader_stage::compute))s.cs[r.x]=r.id;
-if(r.y&unsigned(shader_stage::pixel))s.ps[r.x]=r.id;}
-bool comp=r.type=='C';
-if(!(comp?(r.x==240&&r.y==135&&r.z==1):((r.type=='D'||r.type=='I')&&(r.x==3||r.x==6)&&r.y==1)))continue;
-if(comp){unsigned ordinal=matches++;if(experimental&&ordinal==unsigned(target))fprintf(legion_log,"EXP_SELECTED ordinal=%u row=%u pipeline=%llx (observation only)\n",ordinal,i+1,(unsigned long long)s.cp);}
-fprintf(legion_log,"CAND row=%u %c list=%llx pipeline=%llx lastRT=%llx",i+1,r.type,(unsigned long long)r.list,(unsigned long long)(comp?s.cp:s.p),(unsigned long long)s.rt);
-for(unsigned j=0;j<16;j++){auto h=comp?s.cs[j]:s.ps[j];if(h)fprintf(legion_log," table%u=%llx",j,(unsigned long long)h);}
-fprintf(legion_log,"\n");}}
-static void tick(effect_runtime*rt){if(rt!=owner)return;
-if(phase.load()==1){note("Recording one frame");phase.store(2);return;}
-if(phase.load()!=2)return;
-phase.store(3);
-std::lock_guard<std::mutex> guard(lockRows);
-note("Capture stopped");
-if(legion_log){
-fprintf(legion_log,"Rows %u capacity 65536\n",used);
-report();fprintf(legion_log,"Metadata %u clipped=%u (U table view binding array row type width height format; P src dst srcBind dstBind row 0 count srcOffset dstOffset)\n",nm,unsigned(clipped));
-for(unsigned i=0;i<nm;i++){auto&m=meta[i];fprintf(legion_log,"%c %llx %llx %u %u %u %u %u %u %u\n",m.k?'U':'P',m.a,m.b,m.x,m.y,m.n,m.k,m.w,m.h,m.fmt);}for(unsigned i=0;i<used;i++){auto &r=rows[i];fprintf(legion_log,"%c %llx %llx %u %u %u\n",r.type,(unsigned long long)r.list,(unsigned long long)r.id,r.x,r.y,r.z);}}
-if(legion_log){fprintf(legion_log,"COPY_METADATA %u clipped=%u\n",nc,unsigned(copyClipped));for(unsigned i=0;i<nc;i++){auto&m=copyMeta[i];fprintf(legion_log,"P %llx %llx %u %u %u %u %u %u %u\n",m.a,m.b,m.x,m.y,m.n,m.k,m.w,m.h,m.fmt);}for(auto &v:info){auto&a=v.second;fprintf(legion_log,"VIEW_RESOURCE %llx %llx %u %u %u\n",v.first,a.res,a.w,a.h,a.fmt);}}
-note("Saved");phase.store(0);}
-static void ui(effect_runtime*rt){uint32_t w=0,h=0;rt->get_screenshot_width_and_height(&w,&h);if(w<320||h<240)return;
-ImGui::TextUnformatted("v0.40 Experimental color | restart to change shader"); ImGui::TextUnformatted(replacement.empty()?"Stock shader":"Replacement armed");
-if(phase.load()){ImGui::TextUnformatted("Capturing...");return;}
-ImGui::Checkbox("Experimental candidate observation",&experimental);
-ImGui::RadioButton("Candidate A",&target,0);ImGui::SameLine();ImGui::RadioButton("Candidate B",&target,1);
-if(ImGui::Button("Capture next frame")){
-using reshade::addon_event;
-if(!installed){
-note("Register pipeline");reshade::register_event<addon_event::bind_pipeline>(bound);
-note("Register draw");reshade::register_event<addon_event::draw>(draw);
-note("Register indexed");reshade::register_event<addon_event::draw_indexed>(idx);
-note("Register dispatch");reshade::register_event<addon_event::dispatch>(cs);
-note("Register reset");reshade::register_event<addon_event::reset_command_list>(resetcmd);
-note("Register tables");reshade::register_event<addon_event::bind_descriptor_tables>(tables);
-note("Register targets");reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(targets);
-note("Register resource events");
-reshade::register_event<addon_event::execute_command_list>(submit);
-reshade::register_event<addon_event::update_descriptor_tables>(updates);
-reshade::register_event<addon_event::copy_descriptor_tables>(copies);
-note("Register frame boundary");reshade::register_event<addon_event::reshade_present>(tick);
-installed=true;}
-owner=rt;matches=0;nm=0;nc=0;clipped=false;copyClipped=false;info.clear();used=0;note("Armed");phase.store(1);}
-if(installed)ImGui::Text("Last capture: %u events",used);}
+static std::wstring folder, ini_path;
+static FILE *log_file=nullptr;
+static std::mutex log_mutex;
+static std::shared_mutex state_mutex;
+static std::mutex compiler_mutex;
+static thread_local bool internal=false;
+struct Internal {
+    bool previous=internal;
+    Internal(){internal=true;}
+    ~Internal(){internal=previous;}
+};
+static void log(const char *msg, uint64_t hash=0, uint64_t handle=0){
+    std::lock_guard<std::mutex> lk(log_mutex);
+    if(log_file){std::fprintf(log_file,"%s hash=%016llx handle=%016llx\n",msg,
+        static_cast<unsigned long long>(hash),static_cast<unsigned long long>(handle));std::fflush(log_file);}
 }
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
- if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
- wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");FILE*f=_wfopen((path+L"-color.cso").c_str(),L"rb");if(f){fseek(f,0,SEEK_END);long len=ftell(f);rewind(f);if(len>32&&len<4194304){replacement.resize(len);if(fread(replacement.data(),1,len,f)!=size_t(len)||memcmp(replacement.data(),"DXBC",4)!=0)replacement.clear();}fclose(f);}}
- recovery::note(replacement.empty()?"FC27 v0.40 stock shader (no replacement file)":"FC27 v0.40 experimental color replacement armed");
- if(!replacement.empty())reshade::register_event<reshade::addon_event::create_pipeline>(replace_color);
- reshade::register_overlay("FC27 Enhanced",recovery::ui);
- }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",recovery::ui);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
+static uint64_t fingerprint(const void *p,size_t n){
+    uint64_t h=14695981039346656037ull;auto b=static_cast<const unsigned char*>(p);
+    while(n--){h^=*b++;h*=1099511628211ull;}return h;
+}
+static HMODULE compiler_module=nullptr, validator_module=nullptr;
+static ComPtr<IDxcCompiler3> compiler;
+static std::string shader_error;
+static bool load_compiler(){
+    if(compiler)return true;
+    // Load the packaged compiler by absolute path, never from current working directory.
+    const auto dir=folder+L"FC27-DXC\\";
+    if(!validator_module)validator_module=LoadLibraryExW((dir+L"dxil.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if(!compiler_module)compiler_module=LoadLibraryExW((dir+L"dxcompiler.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if(!compiler_module){shader_error="Missing FC27-DXC/dxcompiler.dll";return false;}
+    auto create=reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(compiler_module,"DxcCreateInstance"));
+    if(!create||FAILED(create(CLSID_DxcCompiler,IID_PPV_ARGS(compiler.ReleaseAndGetAddressOf())))){
+        shader_error="DXC initialization failed";return false;
+    }
+    return true;
+}
+static Bytes compile(const char *source,const wchar_t* entry,const wchar_t* profile,const Values* values=nullptr){
+    std::lock_guard<std::mutex> lock(compiler_mutex);
+    shader_error.clear();
+    if(!load_compiler()){log(shader_error.c_str());return {};}
+    std::vector<std::wstring> args={L"-E",entry,L"-T",profile,L"-O3",L"-Ges"};
+    if(values)for(size_t i=0;i<values->size();++i){args.emplace_back(L"-D");args.push_back(std::wstring(defines[i])+L"="+std::to_wstring((*values)[i]));}
+    std::vector<LPCWSTR> argv;for(auto &a:args)argv.push_back(a.c_str());
+    DxcBuffer buffer={source,std::strlen(source),DXC_CP_UTF8};
+    ComPtr<IDxcResult> result; HRESULT hr=compiler->Compile(&buffer,argv.data(),static_cast<UINT32>(argv.size()),nullptr,IID_PPV_ARGS(result.GetAddressOf()));
+    HRESULT status=E_FAIL;
+    if(SUCCEEDED(hr)&&result)result->GetStatus(&status);
+    if(FAILED(status)){
+        ComPtr<IDxcBlobUtf8> err;
+        if(result)result->GetOutput(DXC_OUT_ERRORS,IID_PPV_ARGS(err.GetAddressOf()),nullptr);
+        shader_error=err&&err->GetStringLength()?err->GetStringPointer():"DXC compilation failed";
+        log(shader_error.c_str());return {};
+    }
+    ComPtr<IDxcBlob> obj;
+    if(FAILED(result->GetOutput(DXC_OUT_OBJECT,IID_PPV_ARGS(obj.GetAddressOf()),nullptr))||!obj||obj->GetBufferSize()<32){
+        shader_error="DXC object missing";log(shader_error.c_str());return {};
+    }
+    const auto *p=static_cast<const unsigned char*>(obj->GetBufferPointer());
+    if(std::memcmp(p,"DXBC",4)!=0){shader_error="Invalid shader container";log(shader_error.c_str());return {};}
+    return Bytes(p,p+obj->GetBufferSize());
+}
+struct Match {
+    device *dev=nullptr;
+    uint64_t hash=0;
+    pipeline_layout layout={};
+    ComPtr<ID3D12RootSignature> root;
+    pipeline alt={};
+};
+struct DeviceData {std::vector<pipeline> owned;};
+static std::unordered_map<uint64_t,Match> matches;
+static std::unordered_map<device*,DeviceData> devices;
+static Bytes active_color, packed_shader, rgb_shader;
+static Values applied=neutral;
+static bool sharpen_compiled=false;
+static std::atomic<bool> enabled{true},remove_sharp{false};
+static std::atomic<uint64_t> color_hits{0},packed_hits{0},rgb_hits{0};
+static std::atomic<uint64_t> color_seen{0},packed_seen{0},rgb_seen{0};
+static std::atomic<unsigned> failures{0};
+static Values ui_values=neutral;
+static bool ui_enabled=true,ui_sharp=false;
+static std::string ui_status="Neutral (stock scene shader)";
+static bool pending=false;
+static ULONGLONG last_change=0;
+
+static void read_ini(){
+    for(size_t i=0;i<ui_values.size();++i)
+        ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],neutral[i],ini_path.c_str())),mins[i],maxs[i]);
+    ui_enabled=GetPrivateProfileIntW(L"Graphics",L"Enabled",1,ini_path.c_str())!=0;
+    ui_sharp=GetPrivateProfileIntW(L"Graphics",L"RemoveSharpening",0,ini_path.c_str())!=0;
+    enabled.store(ui_enabled);remove_sharp.store(ui_sharp);
+    pending=ui_values!=neutral;last_change=0;
+}
+static void save_ini(){
+    for(size_t i=0;i<ui_values.size();++i)
+        WritePrivateProfileStringW(L"Graphics",keys[i],std::to_wstring(applied[i]).c_str(),ini_path.c_str());
+    WritePrivateProfileStringW(L"Graphics",L"Enabled",ui_enabled?L"1":L"0",ini_path.c_str());
+    WritePrivateProfileStringW(L"Graphics",L"RemoveSharpening",ui_sharp?L"1":L"0",ini_path.c_str());
+}
+static bool retain(device *d,pipeline p){
+    auto &list=devices[d].owned;
+    if(list.size()>=limit_per_device)return false;
+    list.push_back(p);return true;
+}
+// state_mutex is held; D3D12 PSO references are retained until device destruction,
+// since previously recorded or submitted command lists can still refer to them.
+static pipeline make_color(Match &m,const Bytes &code){
+    if(code.empty()||!m.layout.handle||devices[m.dev].owned.size()>=limit_per_device)return {};
+    shader_desc shader={};shader.code=code.data();shader.code_size=code.size();
+    pipeline_subobject sub={pipeline_subobject_type::compute_shader,1,&shader};
+    pipeline p={};Internal guard;
+    if(!m.dev->create_pipeline(m.layout,1,&sub,&p)||!p.handle){
+        ++failures;log("Color PSO creation failed; stock retained",m.hash);return {};
+    }
+    retain(m.dev,p);log("Color PSO created",m.hash,p.handle);return p;
+}
+static void init_device(device *d){
+    if(d->get_api()!=device_api::d3d12)return;
+    std::unique_lock<std::shared_mutex> lk(state_mutex);
+    devices.try_emplace(d);
+    if(!sharpen_compiled){
+        sharpen_compiled=true;
+        packed_shader=compile(sharpen_source,L"Packed",L"ps_6_0");
+        rgb_shader=compile(sharpen_source,L"Rgb",L"ps_6_0");
+        if(ui_values!=neutral){
+            active_color=compile(color_source,L"csSingleMip",L"cs_6_0",&ui_values);
+            if(!active_color.empty()){
+                applied=ui_values;pending=false;ui_status="Saved graphics settings loaded";
+            }else{ui_status="Saved settings failed to compile; stock retained";pending=false;}
+        }
+    }
+}
+static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
+    if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
+    uint64_t hash=0;uint32_t slot=0;
+    for(uint32_t i=0;i<count;i++){
+        const auto &sub=subs[i];
+        if(sub.count!=1||!sub.data||(sub.type!=pipeline_subobject_type::compute_shader&&sub.type!=pipeline_subobject_type::pixel_shader))continue;
+        const auto &s=*static_cast<const shader_desc*>(sub.data);
+        if(!s.code||!s.code_size)continue;
+        uint64_t h=fingerprint(s.code,s.code_size);
+        if((sub.type==pipeline_subobject_type::compute_shader&&h==color_hash)||
+            (sub.type==pipeline_subobject_type::pixel_shader&&(h==packed_hash||h==rgb_hash))){hash=h;slot=i;break;}
+    }
+    if(!hash)return;
+    std::unique_lock<std::shared_mutex> lk(state_mutex);
+    if(matches.find(p.handle)!=matches.end())return;
+    Match m;m.dev=d;m.hash=hash;m.layout=layout;
+    m.root=reinterpret_cast<ID3D12RootSignature*>(layout.handle);
+    log("Native shader matched",hash,p.handle);
+    if(hash==color_hash){
+        ++color_seen;
+        if(!active_color.empty())m.alt=make_color(m,active_color);
+    } else {
+        if(hash==packed_hash)++packed_seen;else ++rgb_seen;
+        const auto &code=hash==packed_hash?packed_shader:rgb_shader;
+        if(!code.empty()&&devices[d].owned.size()<limit_per_device){
+            std::vector<pipeline_subobject> clone(subs,subs+count);
+            shader_desc sh=*static_cast<const shader_desc*>(clone[slot].data);sh.code=code.data();sh.code_size=code.size();
+            clone[slot].data=&sh;Internal guard;pipeline alt={};
+            if(d->create_pipeline(layout,count,clone.data(),&alt)&&alt.handle){
+                retain(d,alt);m.alt=alt;log("Sharpen bypass PSO created",hash,alt.handle);
+            }else{++failures;log("Sharpen bypass PSO failed; stock retained",hash);}
+        }
+    }
+    matches.emplace(p.handle,std::move(m));
+}
+static void destroy_pipeline(device*,pipeline p){
+    if(internal)return;
+    // Drop the lookup, but retain our PSO until device teardown.
+    std::unique_lock<std::shared_mutex> lk(state_mutex);matches.erase(p.handle);
+}
+static void destroy_device(device *d){
+    std::vector<pipeline> owned;
+    {
+        std::unique_lock<std::shared_mutex> lk(state_mutex);
+        for(auto i=matches.begin();i!=matches.end();){if(i->second.dev==d)i=matches.erase(i);else ++i;}
+        auto i=devices.find(d);if(i!=devices.end()){owned=std::move(i->second.owned);devices.erase(i);}
+    }
+    Internal guard;for(auto p:owned)d->destroy_pipeline(p);
+}
+static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
+    if(internal||!enabled.load(std::memory_order_relaxed)||!p.handle||
+        (stages!=pipeline_stage::all&&stages!=pipeline_stage::all_graphics&&stages!=pipeline_stage::all_compute))return;
+    std::shared_lock<std::shared_mutex> lk(state_mutex);
+    auto it=matches.find(p.handle);if(it==matches.end()||!it->second.alt.handle)return;
+    const auto &m=it->second;
+    if(m.hash!=color_hash&&!remove_sharp.load(std::memory_order_relaxed))return;
+    // 'all' deliberately avoids changing blend factor or primitive topology in ReShade's D3D12 implementation.
+    Internal guard;cmd->bind_pipeline(pipeline_stage::all,m.alt);
+    if(m.hash==color_hash)++color_hits;else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
+}
+static void apply_values(){
+    pending=false;
+    if(ui_values==applied)return;
+    Bytes code;
+    if(ui_values!=neutral){
+        code=compile(color_source,L"csSingleMip",L"cs_6_0",&ui_values);
+        if(code.empty()){ui_status="Shader compile failed; previous settings retained. See log.";return;}
+    }
+    std::unique_lock<std::shared_mutex> lk(state_mutex);
+    // Commit all new variants together, or keep the previous settings.
+    std::unordered_map<device*,size_t> needs;
+    for(auto &it:matches)if(it.second.hash==color_hash&&!code.empty())++needs[it.second.dev];
+    for(auto &it:needs)if(devices[it.first].owned.size()+it.second>limit_per_device){
+        ui_status="Safe PSO cache limit reached; restart game for further changes.";return;
+    }
+    std::vector<std::pair<Match*,pipeline>> next;
+    for(auto &it:matches)if(it.second.hash==color_hash){
+        auto p=make_color(it.second,code);
+        if(!code.empty()&&!p.handle){ui_status="Native PSO creation failed; previous settings retained.";return;}
+        next.emplace_back(&it.second,p);
+    }
+    for(auto &it:next)it.first->alt=it.second;
+    active_color=std::move(code);applied=ui_values;
+    ui_status=applied==neutral?"Neutral (stock scene shader)":"Applied to the native scene pipeline";
+    save_ini();
+    log("Graphics values applied",color_hash);
+}
+static void overlay(effect_runtime*rt){
+    if(rt->get_device()->get_api()!=device_api::d3d12)return;
+    ImGui::TextUnformatted("FC27 Enhanced v0.44");
+    if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
+    if(ImGui::Checkbox("Remove native sharpening (experimental)",&ui_sharp)){remove_sharp.store(ui_sharp);save_ini();}
+    const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend"};
+    bool changed=false;
+    for(size_t i=0;i<ui_values.size();++i){
+        float v=ui_values[i]*0.01f;
+        if(ImGui::SliderFloat(labels[i],&v,mins[i]*0.01f,maxs[i]*0.01f,"%.2f")){
+            ui_values[i]=static_cast<int>(std::lround(v*100.0f));changed=true;
+        }
+    }
+    if(ImGui::Button("Neutral / stock")){ui_values=neutral;changed=true;}
+    ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
+    if(changed){pending=true;last_change=GetTickCount64();}
+    if(pending&&GetTickCount64()-last_change>=160)apply_values();
+    if(ImGui::Button("Apply now"))apply_values();
+    ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
+    ImGui::Separator();
+    ImGui::Text("Native color: %llu matched / %llu replaced",(unsigned long long)color_seen.load(),(unsigned long long)color_hits.load());
+    ImGui::Text("Packed sharpen: %llu matched / %llu bypassed",(unsigned long long)packed_seen.load(),(unsigned long long)packed_hits.load());
+    ImGui::Text("RGB sharpen: %llu matched / %llu bypassed",(unsigned long long)rgb_seen.load(),(unsigned long long)rgb_hits.load());
+    ImGui::Text("PSO creation failures: %u",failures.load());
+    ImGui::TextUnformatted("DLSS/TAA and motion vectors unchanged.");
+}
+}
+BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
+    if(reason==DLL_PROCESS_ATTACH){
+        if(!reshade::register_addon(mod))return FALSE;
+        wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(mod,p,MAX_PATH);
+        if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
+        ini_path=folder+L"FC27-Enhanced.ini";
+        log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
+        log("FC27 Enhanced v0.44");
+        read_ini();
+        using reshade::addon_event;
+        reshade::register_event<addon_event::init_device>(init_device);
+        reshade::register_event<addon_event::destroy_device>(destroy_device);
+        reshade::register_event<addon_event::init_pipeline>(init_pipeline);
+        reshade::register_event<addon_event::destroy_pipeline>(destroy_pipeline);
+        reshade::register_event<addon_event::bind_pipeline>(bind);
+        reshade::register_overlay("FC27 Enhanced",overlay);
+    }else if(reason==DLL_PROCESS_DETACH){
+        reshade::unregister_overlay("FC27 Enhanced",overlay);
+        reshade::unregister_addon(mod);
+        if(log_file){std::fclose(log_file);log_file=nullptr;}
+    }
+    return TRUE;
 }

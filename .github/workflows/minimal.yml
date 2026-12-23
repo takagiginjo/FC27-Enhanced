@@ -1,7 +1,8 @@
-name: Resource Hunter 0.36
+name: FC27 Enhanced v0.44
 on:
   push:
     branches: [experiment/v0.32-probes]
+  workflow_dispatch:
 jobs:
   build:
     runs-on: windows-2022
@@ -9,10 +10,37 @@ jobs:
       - uses: actions/checkout@v4
       - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git fc27-enhanced/deps/reshade
       - run: git -C fc27-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+      - name: Fetch pinned DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/dxc_2025_07_14.zip' -OutFile dxc.zip
+          if ((Get-FileHash dxc.zip -Algorithm SHA256).Hash -ne '9AD895A6B039E3A8F8C22A1009F866800B840A74B50DB9218D13319E215EA8A4') { throw 'DXC archive checksum mismatch' }
+          Expand-Archive dxc.zip fc27-enhanced/deps/dxc
+      - name: Validate replacement shaders
+        shell: pwsh
+        run: |
+          $dxc = 'fc27-enhanced/deps/dxc/bin/x64/dxc.exe'
+          & $dxc -T cs_6_0 -E csSingleMip -Ges -O3 -Fo color-test.cso fc27-enhanced/color.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'Color shader failed' }
+          & $dxc -T cs_6_0 -E csSingleMip -Ges -O3 -D EXPOSURE_I=150 -D CONTRAST_I=120 -D SATURATION_I=125 -D VIGNETTE_I=100 -D CA_I=200 -D DEFOCUS_I=200 -D TONEMAP_I=100 -Fo color-max.cso fc27-enhanced/color.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'Slider shader failed' }
+          foreach ($entry in @('Packed','Rgb')) {
+            & $dxc -T ps_6_0 -E $entry -Ges -O3 -Fo "$entry.cso" fc27-enhanced/sharpen.hlsl
+            if ($LASTEXITCODE -ne 0) { throw "Sharpen shader $entry failed" }
+          }
       - run: cmake -S fc27-enhanced -B build-lab -A x64
       - run: cmake --build build-lab --config Release
+      - name: Package addon and private shader compiler
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package/FC27-DXC | Out-Null
+          Copy-Item build-lab/Release/FC27-Enhanced.addon64 package/
+          Copy-Item fc27-enhanced/deps/dxc/bin/x64/dxcompiler.dll,fc27-enhanced/deps/dxc/bin/x64/dxil.dll package/FC27-DXC/
+          Get-ChildItem fc27-enhanced/deps/dxc -File | Where-Object { $_.Name -match 'LICENSE|NOTICE' } | Copy-Item -Destination package/FC27-DXC/
+          Copy-Item fc27-enhanced/INSTALL-v044.txt package/
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Resource-Hunter-036
-          path: build-lab/Release/FC27-Enhanced.addon64
+          name: FC27-Enhanced-v044
+          path: package/
           if-no-files-found: error

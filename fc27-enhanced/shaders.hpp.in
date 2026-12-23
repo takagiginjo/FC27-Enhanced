@@ -1,0 +1,3 @@
+#pragma once
+inline constexpr char color_source[] = R"FC27HLSL(@COLOR_HLSL@)FC27HLSL";
+inline constexpr char sharpen_source[] = R"FC27HLSL(@SHARPEN_HLSL@)FC27HLSL";
