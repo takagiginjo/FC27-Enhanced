@@ -19,7 +19,7 @@ using namespace reshade::api;
 
 #include <atomic>
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="Resource Hunter v0.37";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="Resource Hunter v0.38";
 static FILE* legion_log=nullptr;
 namespace recovery {
 struct Row {char type;uintptr_t list;uint64_t id;unsigned x,y,z;};
@@ -28,6 +28,7 @@ static unsigned used=0;
 static std::mutex lockRows;
 static std::atomic<int> phase{0};
 static bool installed=false;
+static int target=0; static bool experimental=false; static unsigned matches=0;
 static void note(const char* msg){
 SYSTEMTIME t;GetLocalTime(&t);
 if(legion_log){fprintf(legion_log,"%02u:%02u:%02u.%03u %s\n",t.wHour,t.wMinute,t.wSecond,t.wMilliseconds,msg);fflush(legion_log);}}
@@ -56,7 +57,7 @@ if(phase!=2||!u)return false;
 std::lock_guard<std::mutex> g(lockRows);if(phase!=2)return false;
 if(n>512)clipped=true;
 for(unsigned i=0;i<n&&i<512;i++){
-auto &v=u[i];if(!v.descriptors||(unsigned(v.type)!=2&&unsigned(v.type)!=3))continue;
+auto &v=u[i];if(!v.descriptors||(v.type!=descriptor_type::shader_resource_view&&v.type!=descriptor_type::unordered_access_view))continue;
 if(v.count>32)clipped=true;
 for(unsigned j=0;j<v.count&&j<32;j++){
 if(nm>=131072){clipped=true;return false;}
@@ -64,11 +65,11 @@ auto view=static_cast<const resource_view*>(v.descriptors)[j];
 auto&m=meta[nm++];m={v.table.handle,view.handle,v.binding+j,v.array_offset,used,unsigned(v.type),0,0,0};
 if(view.handle){auto it=info.find(view.handle);if(it==info.end()&&info.size()<16384){Info a{};auto res=d->get_resource_from_view(view);a.res=res.handle;if(res.handle){auto desc=d->get_resource_desc(res);if(desc.type==resource_type::texture_2d){a.w=desc.texture.width;a.h=desc.texture.height;a.fmt=unsigned(desc.texture.format);}}it=info.emplace(view.handle,a).first;}if(it!=info.end()){m.w=it->second.w;m.h=it->second.h;m.fmt=it->second.fmt;}}
 }}return false;}
-static bool copies(device*,unsigned n,const descriptor_table_copy*v){
+static bool copies(device*d,unsigned n,const descriptor_table_copy*v){
 if(phase!=2||!v)return false;
 std::lock_guard<std::mutex> g(lockRows);if(phase!=2)return false;
 if(n>512)copyClipped=true;
-for(unsigned i=0;i<n&&i<512;i++){if(nc>=131072){copyClipped=true;break;}auto&t=v[i];copyMeta[nc++]={t.source_table.handle,t.dest_table.handle,t.source_binding,t.dest_binding,used,0,t.count,t.source_array_offset,t.dest_array_offset};}return false;}
+for(unsigned i=0;i<n&&i<512;i++){if(nc>=131072){copyClipped=true;break;}auto&t=v[i];descriptor_heap sh{},dh{};uint32_t so=0,doff=0;d->get_descriptor_heap_offset(t.source_table,t.source_binding,t.source_array_offset,&sh,&so);d->get_descriptor_heap_offset(t.dest_table,t.dest_binding,t.dest_array_offset,&dh,&doff);if(nc<131072){copyMeta[nc++]={sh.handle,dh.handle,so,doff,used,0,t.count,0,0};}if(nc>=131072){copyClipped=true;break;}copyMeta[nc++]={t.source_table.handle,t.dest_table.handle,t.source_binding,t.dest_binding,used,0,t.count,t.source_array_offset,t.dest_array_offset};}return false;}
 static void report(){
 struct State{uint64_t cp=0,p=0,rt=0,cs[16]={},ps[16]={};};
 std::unordered_map<uintptr_t,State> states;
@@ -82,6 +83,7 @@ if(r.y&unsigned(shader_stage::compute))s.cs[r.x]=r.id;
 if(r.y&unsigned(shader_stage::pixel))s.ps[r.x]=r.id;}
 bool comp=r.type=='C';
 if(!(comp?(r.x==240&&r.y==135&&r.z==1):((r.type=='D'||r.type=='I')&&(r.x==3||r.x==6)&&r.y==1)))continue;
+if(comp){unsigned ordinal=matches++;if(experimental&&ordinal==unsigned(target))fprintf(legion_log,"EXP_SELECTED ordinal=%u row=%u pipeline=%llx (observation only)\n",ordinal,i+1,(unsigned long long)s.cp);}
 fprintf(legion_log,"CAND row=%u %c list=%llx pipeline=%llx lastRT=%llx",i+1,r.type,(unsigned long long)r.list,(unsigned long long)(comp?s.cp:s.p),(unsigned long long)s.rt);
 for(unsigned j=0;j<16;j++){auto h=comp?s.cs[j]:s.ps[j];if(h)fprintf(legion_log," table%u=%llx",j,(unsigned long long)h);}
 fprintf(legion_log,"\n");}}
@@ -98,8 +100,10 @@ for(unsigned i=0;i<nm;i++){auto&m=meta[i];fprintf(legion_log,"%c %llx %llx %u %u
 if(legion_log){fprintf(legion_log,"COPY_METADATA %u clipped=%u\n",nc,unsigned(copyClipped));for(unsigned i=0;i<nc;i++){auto&m=copyMeta[i];fprintf(legion_log,"P %llx %llx %u %u %u %u %u %u %u\n",m.a,m.b,m.x,m.y,m.n,m.k,m.w,m.h,m.fmt);}for(auto &v:info){auto&a=v.second;fprintf(legion_log,"VIEW_RESOURCE %llx %llx %u %u %u\n",v.first,a.res,a.w,a.h,a.fmt);}}
 note("Saved");phase.store(0);}
 static void ui(effect_runtime*rt){uint32_t w=0,h=0;rt->get_screenshot_width_and_height(&w,&h);if(w<320||h<240)return;
-ImGui::TextUnformatted("v0.37 Resource Hunter | Arm after kickoff");
+ImGui::TextUnformatted("v0.38 Resource Hunter | Arm after kickoff");
 if(phase.load()){ImGui::TextUnformatted("Capturing...");return;}
+ImGui::Checkbox("Experimental candidate observation",&experimental);
+ImGui::RadioButton("Candidate A",&target,0);ImGui::SameLine();ImGui::RadioButton("Candidate B",&target,1);
 if(ImGui::Button("Capture next frame")){
 using reshade::addon_event;
 if(!installed){
@@ -116,13 +120,13 @@ reshade::register_event<addon_event::update_descriptor_tables>(updates);
 reshade::register_event<addon_event::copy_descriptor_tables>(copies);
 note("Register frame boundary");reshade::register_event<addon_event::reshade_present>(tick);
 installed=true;}
-owner=rt;nm=0;nc=0;clipped=false;copyClipped=false;info.clear();used=0;note("Armed");phase.store(1);}
+owner=rt;matches=0;nm=0;nc=0;clipped=false;copyClipped=false;info.clear();used=0;note("Armed");phase.store(1);}
 if(installed)ImGui::Text("Last capture: %u events",used);}
 }
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- recovery::note("FC27 v0.37 GUI only");
+ recovery::note("FC27 v0.38 GUI only");
  reshade::register_overlay("FC27 Enhanced",recovery::ui);
  }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",recovery::ui);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
 }
