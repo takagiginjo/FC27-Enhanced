@@ -39,7 +39,7 @@ static void bound(command_list*c,pipeline_stage stage,pipeline p){logrow('B',c,p
 static bool draw(command_list*c,uint32_t n,uint32_t k,uint32_t,uint32_t){logrow('D',c,0,n,k);return false;}
 static bool idx(command_list*c,uint32_t n,uint32_t k,uint32_t,int32_t,uint32_t){logrow('I',c,0,n,k);return false;}
 static bool cs(command_list*c,uint32_t x,uint32_t y,uint32_t z){logrow('C',c,0,x,y,z);return false;}
-static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t){
+static void tables(command_list*c,shader_stage stages,pipeline_layout layout,uint32_t first,uint32_t count,const descriptor_table*t,uint32_t,const uint32_t*){
 if(phase.load()!=2||!t)return;
 for(unsigned i=0;i<count&&i<16;i++)logrow('T',c,t[i].handle,first+i,unsigned(stages),count);}
 static void targets(command_list*c,uint32_t n,const resource_view*v,resource_view depth){
