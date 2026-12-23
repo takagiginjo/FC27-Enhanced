@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.48 diagnostic - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.49 - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -136,7 +136,7 @@ static void read_ini(){
     for(size_t i=0;i<ui_values.size();++i)
         ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],neutral[i],ini_path.c_str())),mins[i],maxs[i]);
     ui_enabled=false;
-    ui_sharp=false;
+    ui_sharp=GetPrivateProfileIntW(L"Graphics",L"RemoveSharpening",0,ini_path.c_str())!=0;
     enabled.store(ui_enabled);remove_sharp.store(ui_sharp);
     pending=false;last_change=0;
 }
@@ -168,8 +168,21 @@ static void init_device(device *d){
     if(d->get_api()!=device_api::d3d12)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
     devices.try_emplace(d);
-    log("Native sharpen hooks disabled");
+    if(diag==3&&remove_sharp.load()&&!sharpen_compiled){
+sharpen_compiled=true;
+packed_shader=compile(sharpen_source,L"Packed",L"ps_6_0");
+rgb_shader=compile(sharpen_source,L"Rgb",L"ps_6_0");}
 }
+static bool suppress(device*d,pipeline_layout,uint32_t n,const pipeline_subobject* subs){
+if(!subs||!remove_sharp.load()||d->get_api()!=device_api::d3d12)return false;
+for(uint32_t i=0;i<n;i++){
+auto &sub=subs[i];if(sub.type!=pipeline_subobject_type::pixel_shader||sub.count!=1||!sub.data)continue;
+auto sh=static_cast<shader_desc*>(sub.data);if(!sh->code)continue;
+auto h=fingerprint(sh->code,sh->code_size);if(h!=packed_hash&&h!=rgb_hash)continue;
+auto &code=h==packed_hash?packed_shader:rgb_shader;if(code.empty())continue;
+sh->code=code.data();sh->code_size=code.size();log("Sharpen replacement requested",h);
+if(h==packed_hash)++packed_hits;else ++rgb_hits;return true;}
+return false;}
 static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
     if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
     if(!subs)return;
@@ -253,11 +266,13 @@ static void apply_values(){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.48 diagnostic");
+    ImGui::TextUnformatted("FC27 Enhanced v0.49");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
 
+    if(ImGui::Checkbox("Suppress native sharpening (restart required)",&ui_sharp))save_ini();
+    ImGui::Text("Sharpen replacement requests: packed %llu / RGB %llu",(unsigned long long)packed_hits.load(),(unsigned long long)rgb_hits.load());
     const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend","Highlight bloom","Mountain Morning inspired","Sharpen compensation"};
     bool changed=false;
     for(size_t i=0;i<ui_values.size();++i){
@@ -287,9 +302,9 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.48 diagnostic");
+        log("FC27 Enhanced v0.49");
         read_ini();
-        diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",0,ini_path.c_str());
+        diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
         log("Diagnostic mode (handle = mode)",0,diag);
         using reshade::addon_event;
@@ -301,6 +316,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         reshade::register_event<addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<addon_event::destroy_pipeline>(destroy_pipeline);
         }
+        if(diag==3&&remove_sharp.load())reshade::register_event<addon_event::create_pipeline>(suppress);
         if(diag==3)reshade::register_event<addon_event::bind_pipeline>(bind);
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
