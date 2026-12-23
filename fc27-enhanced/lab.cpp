@@ -19,8 +19,19 @@ using namespace reshade::api;
 
 #include <atomic>
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="Resource Hunter v0.38";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="Resource Hunter v0.40";
 static FILE* legion_log=nullptr;
+static std::vector<unsigned char> replacement;
+static uint64_t fingerprint(const void*p,size_t n){uint64_t h=14695981039346656037ull;auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}return h;}
+static bool replace_color(device*d,pipeline_layout,uint32_t n,pipeline_subobject* sub){
+ if(d->get_api()!=device_api::d3d12||replacement.empty())return false;
+ bool changed=false;
+ for(uint32_t i=0;i<n;i++)if(sub[i].type==pipeline_subobject_type::compute_shader&&sub[i].count==1&&sub[i].data){
+ auto *a=const_cast<shader_desc*>(static_cast<const shader_desc*>(sub[i].data));
+ if(a->code&&fingerprint(a->code,a->code_size)==0xac319e858ba8b443ull){a->code=replacement.data();a->code_size=replacement.size();changed=true;if(legion_log){fprintf(legion_log,"COLOR replacement ac319e858ba8b443 applied\n");fflush(legion_log);}}
+ }return changed;
+}
+
 namespace recovery {
 struct Row {char type;uintptr_t list;uint64_t id;unsigned x,y,z;};
 static Row rows[65536];
@@ -100,7 +111,7 @@ for(unsigned i=0;i<nm;i++){auto&m=meta[i];fprintf(legion_log,"%c %llx %llx %u %u
 if(legion_log){fprintf(legion_log,"COPY_METADATA %u clipped=%u\n",nc,unsigned(copyClipped));for(unsigned i=0;i<nc;i++){auto&m=copyMeta[i];fprintf(legion_log,"P %llx %llx %u %u %u %u %u %u %u\n",m.a,m.b,m.x,m.y,m.n,m.k,m.w,m.h,m.fmt);}for(auto &v:info){auto&a=v.second;fprintf(legion_log,"VIEW_RESOURCE %llx %llx %u %u %u\n",v.first,a.res,a.w,a.h,a.fmt);}}
 note("Saved");phase.store(0);}
 static void ui(effect_runtime*rt){uint32_t w=0,h=0;rt->get_screenshot_width_and_height(&w,&h);if(w<320||h<240)return;
-ImGui::TextUnformatted("v0.38 Resource Hunter | Arm after kickoff");
+ImGui::TextUnformatted("v0.40 Experimental color | restart to change shader"); ImGui::TextUnformatted(replacement.empty()?"Stock shader":"Replacement armed");
 if(phase.load()){ImGui::TextUnformatted("Capturing...");return;}
 ImGui::Checkbox("Experimental candidate observation",&experimental);
 ImGui::RadioButton("Candidate A",&target,0);ImGui::SameLine();ImGui::RadioButton("Candidate B",&target,1);
@@ -125,8 +136,9 @@ if(installed)ImGui::Text("Last capture: %u events",used);}
 }
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
- wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- recovery::note("FC27 v0.38 GUI only");
+ wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");FILE*f=_wfopen((path+L"-color.cso").c_str(),L"rb");if(f){fseek(f,0,SEEK_END);long len=ftell(f);rewind(f);if(len>32&&len<4194304){replacement.resize(len);if(fread(replacement.data(),1,len,f)!=size_t(len)||memcmp(replacement.data(),"DXBC",4)!=0)replacement.clear();}fclose(f);}}
+ recovery::note(replacement.empty()?"FC27 v0.40 stock shader (no replacement file)":"FC27 v0.40 experimental color replacement armed");
+ if(!replacement.empty())reshade::register_event<reshade::addon_event::create_pipeline>(replace_color);
  reshade::register_overlay("FC27 Enhanced",recovery::ui);
  }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",recovery::ui);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
 }
