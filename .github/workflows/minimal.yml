@@ -1,0 +1,18 @@
+name: Minimal Hunter 0.34
+on:
+  push:
+    branches: [experiment/v0.32-probes]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git fc27-enhanced/deps/reshade
+      - run: git -C fc27-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+      - run: cmake -S fc27-enhanced -B build-lab -A x64
+      - run: cmake --build build-lab --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FC27-Minimal-Hunter-034
+          path: build-lab/Release/FC27-Enhanced.addon64
+          if-no-files-found: error
