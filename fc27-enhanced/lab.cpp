@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.44 - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.45 - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -125,10 +125,10 @@ static ULONGLONG last_change=0;
 static void read_ini(){
     for(size_t i=0;i<ui_values.size();++i)
         ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],neutral[i],ini_path.c_str())),mins[i],maxs[i]);
-    ui_enabled=GetPrivateProfileIntW(L"Graphics",L"Enabled",1,ini_path.c_str())!=0;
-    ui_sharp=GetPrivateProfileIntW(L"Graphics",L"RemoveSharpening",0,ini_path.c_str())!=0;
+    ui_enabled=false;
+    ui_sharp=false;
     enabled.store(ui_enabled);remove_sharp.store(ui_sharp);
-    pending=ui_values!=neutral;last_change=0;
+    pending=false;last_change=0;
 }
 static void save_ini(){
     for(size_t i=0;i<ui_values.size();++i)
@@ -157,17 +157,7 @@ static void init_device(device *d){
     if(d->get_api()!=device_api::d3d12)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
     devices.try_emplace(d);
-    if(!sharpen_compiled){
-        sharpen_compiled=true;
-        packed_shader=compile(sharpen_source,L"Packed",L"ps_6_0");
-        rgb_shader=compile(sharpen_source,L"Rgb",L"ps_6_0");
-        if(ui_values!=neutral){
-            active_color=compile(color_source,L"csSingleMip",L"cs_6_0",&ui_values);
-            if(!active_color.empty()){
-                applied=ui_values;pending=false;ui_status="Saved graphics settings loaded";
-            }else{ui_status="Saved settings failed to compile; stock retained";pending=false;}
-        }
-    }
+    log("Stock startup; sharpening isolated");
 }
 static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
     if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
@@ -181,33 +171,19 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
         if((sub.type==pipeline_subobject_type::compute_shader&&h==color_hash)||
             (sub.type==pipeline_subobject_type::pixel_shader&&(h==packed_hash||h==rgb_hash))){hash=h;slot=i;break;}
     }
-    if(!hash)return;
+    if(hash!=color_hash)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
     if(matches.find(p.handle)!=matches.end())return;
     Match m;m.dev=d;m.hash=hash;m.layout=layout;
     m.root=reinterpret_cast<ID3D12RootSignature*>(layout.handle);
     log("Native shader matched",hash,p.handle);
-    if(hash==color_hash){
-        ++color_seen;
-        if(!active_color.empty())m.alt=make_color(m,active_color);
-    } else {
-        if(hash==packed_hash)++packed_seen;else ++rgb_seen;
-        const auto &code=hash==packed_hash?packed_shader:rgb_shader;
-        if(!code.empty()&&devices[d].owned.size()<limit_per_device){
-            std::vector<pipeline_subobject> clone(subs,subs+count);
-            shader_desc sh=*static_cast<const shader_desc*>(clone[slot].data);sh.code=code.data();sh.code_size=code.size();
-            clone[slot].data=&sh;Internal guard;pipeline alt={};
-            if(d->create_pipeline(layout,count,clone.data(),&alt)&&alt.handle){
-                retain(d,alt);m.alt=alt;log("Sharpen bypass PSO created",hash,alt.handle);
-            }else{++failures;log("Sharpen bypass PSO failed; stock retained",hash);}
-        }
-    }
+    ++color_seen;
     matches.emplace(p.handle,std::move(m));
 }
 static void destroy_pipeline(device*,pipeline p){
     if(internal)return;
     // Drop the lookup, but retain our PSO until device teardown.
-    std::unique_lock<std::shared_mutex> lk(state_mutex);matches.erase(p.handle);
+    std::unique_lock<std::shared_mutex> lk(state_mutex);if(matches.erase(p.handle))log("Color destroyed",color_hash,p.handle);
 }
 static void destroy_device(device *d){
     std::vector<pipeline> owned;
@@ -226,18 +202,23 @@ static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
     const auto &m=it->second;
     if(m.hash!=color_hash&&!remove_sharp.load(std::memory_order_relaxed))return;
     // 'all' deliberately avoids changing blend factor or primitive topology in ReShade's D3D12 implementation.
-    Internal guard;cmd->bind_pipeline(pipeline_stage::all,m.alt);
+    if(cmd->get_device()!=m.dev||stages==pipeline_stage::all_graphics)return;
+    Internal guard;
+    if(!color_hits.load())log("First color bind begin",m.hash,m.alt.handle);
+    reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native())->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(m.alt.handle));
+    if(!color_hits.load())log("First color bind returned",m.hash,m.alt.handle);
     if(m.hash==color_hash)++color_hits;else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
 }
 static void apply_values(){
     pending=false;
-    if(ui_values==applied)return;
+    if(ui_values==applied&&ui_values==neutral)return;
     Bytes code;
     if(ui_values!=neutral){
         code=compile(color_source,L"csSingleMip",L"cs_6_0",&ui_values);
         if(code.empty()){ui_status="Shader compile failed; previous settings retained. See log.";return;}
     }
     std::unique_lock<std::shared_mutex> lk(state_mutex);
+    if(matches.empty()){ui_status="No scene pipeline yet; retry Apply after kickoff";return;}
     // Commit all new variants together, or keep the previous settings.
     std::unordered_map<device*,size_t> needs;
     for(auto &it:matches)if(it.second.hash==color_hash&&!code.empty())++needs[it.second.dev];
@@ -258,9 +239,9 @@ static void apply_values(){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.44");
+    ImGui::TextUnformatted("FC27 Enhanced v0.45");
     if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
-    if(ImGui::Checkbox("Remove native sharpening (experimental)",&ui_sharp)){remove_sharp.store(ui_sharp);save_ini();}
+    ImGui::TextUnformatted("Sharpening isolated. Enable after kickoff, then Apply now.");
     const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend"};
     bool changed=false;
     for(size_t i=0;i<ui_values.size();++i){
@@ -272,8 +253,8 @@ static void overlay(effect_runtime*rt){
     if(ImGui::Button("Neutral / stock")){ui_values=neutral;changed=true;}
     ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
     if(changed){pending=true;last_change=GetTickCount64();}
-    if(pending&&GetTickCount64()-last_change>=160)apply_values();
-    if(ImGui::Button("Apply now"))apply_values();
+    if(ui_enabled&&pending&&GetTickCount64()-last_change>=160)apply_values();
+    if(ui_enabled&&ImGui::Button("Apply now"))apply_values();
     ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
     ImGui::Separator();
     ImGui::Text("Native color: %llu matched / %llu replaced",(unsigned long long)color_seen.load(),(unsigned long long)color_hits.load());
@@ -290,7 +271,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.44");
+        log("FC27 Enhanced v0.45");
         read_ini();
         using reshade::addon_event;
         reshade::register_event<addon_event::init_device>(init_device);
