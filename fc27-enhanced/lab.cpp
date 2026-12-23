@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.47 - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.48 diagnostic - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -51,7 +51,7 @@ struct Internal {
 };
 static void log(const char *msg, uint64_t hash=0, uint64_t handle=0){
     std::lock_guard<std::mutex> lk(log_mutex);
-    if(log_file){std::fprintf(log_file,"%s hash=%016llx handle=%016llx\n",msg,
+    if(log_file){std::fprintf(log_file,"[%llu ms T%lu] ",(unsigned long long)GetTickCount64(),GetCurrentThreadId());std::fprintf(log_file,"%s hash=%016llx handle=%016llx\n",msg,
         static_cast<unsigned long long>(hash),static_cast<unsigned long long>(handle));std::fflush(log_file);}
 }
 static uint64_t fingerprint(const void *p,size_t n){
@@ -163,6 +163,7 @@ static pipeline make_color(Match &m,const Bytes &code){
     }
     retain(m.dev,p);log("Color PSO created",m.hash,p.handle);return p;
 }
+static unsigned diag=0;
 static void init_device(device *d){
     if(d->get_api()!=device_api::d3d12)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
@@ -171,10 +172,11 @@ static void init_device(device *d){
 }
 static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
     if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
+    if(!subs)return;
     uint64_t hash=0;uint32_t slot=0;
     for(uint32_t i=0;i<count;i++){
         const auto &sub=subs[i];
-        if(sub.count!=1||!sub.data||(sub.type!=pipeline_subobject_type::compute_shader&&sub.type!=pipeline_subobject_type::pixel_shader))continue;
+        if(sub.count!=1||!sub.data||(sub.type!=pipeline_subobject_type::compute_shader))continue;
         const auto &s=*static_cast<const shader_desc*>(sub.data);
         if(!s.code||!s.code_size)continue;
         uint64_t h=fingerprint(s.code,s.code_size);
@@ -182,6 +184,8 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
             (sub.type==pipeline_subobject_type::pixel_shader&&(h==packed_hash||h==rgb_hash))){hash=h;slot=i;break;}
     }
     if(hash!=color_hash)return;
+    log("Compute match before tracking",hash,p.handle);
+    if(diag==1)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
     if(matches.find(p.handle)!=matches.end())return;
     Match m;m.dev=d;m.hash=hash;m.layout=layout;
@@ -249,7 +253,9 @@ static void apply_values(){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.47");
+    ImGui::TextUnformatted("FC27 Enhanced v0.48 diagnostic");
+    ImGui::Text("Diagnostic mode %u",diag);
+    if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
 
     const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend","Highlight bloom","Mountain Morning inspired","Sharpen compensation"};
@@ -281,15 +287,21 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.47");
+        log("FC27 Enhanced v0.48 diagnostic");
         read_ini();
+        diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",0,ini_path.c_str());
+        if(diag>3)diag=0;
+        log("Diagnostic mode (handle = mode)",0,diag);
         using reshade::addon_event;
+        if(diag==1)reshade::register_event<addon_event::init_pipeline>(init_pipeline);
+        if(diag>=2){
         reshade::register_event<addon_event::init_device>(init_device);
         reshade::register_event<addon_event::destroy_device>(destroy_device);
 
         reshade::register_event<addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<addon_event::destroy_pipeline>(destroy_pipeline);
-        reshade::register_event<addon_event::bind_pipeline>(bind);
+        }
+        if(diag==3)reshade::register_event<addon_event::bind_pipeline>(bind);
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
         reshade::unregister_overlay("FC27 Enhanced",overlay);
