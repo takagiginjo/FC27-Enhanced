@@ -1010,7 +1010,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  hud::active=hud::budget.load()!=0||hud::sceneProbe.load();
  {std::lock_guard<std::mutex> lock(traceLock);ImGui::Text("PS %u | CS %u | skipped %u | candidates %u | remaining %d",psReg.load(),csReg.load(),missReg.load(),unsigned(huntMasks.size()),pending);}
  ImGui::TextUnformatted("Passive only | capture after kickoff");
- else {
+ {
  bool collectNow=collectCode.load();if(ImGui::Checkbox("Cache new shader bytecode",&collectNow)){collectCode.store(collectNow);if(legion_log){fprintf(legion_log,"HUNTER cache=%d\n",int(collectNow));fflush(legion_log);}}
  ImGui::TextUnformatted("Temporal Hunter - select the actual running mode (labels only)");
  for(int j=1;j<=3;j++){if(ImGui::Button(j==1?"TAA / HUD visible":j==2?"TAA / HUD hidden":"AA off / HUD visible")){std::lock_guard<std::mutex> g(traceLock);if(!pending){phase30=j;huntMode=0;pending=13;}}}
