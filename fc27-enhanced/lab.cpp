@@ -1009,7 +1009,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
  }
  hud::active=hud::budget.load()!=0||hud::sceneProbe.load();
  {std::lock_guard<std::mutex> lock(traceLock);ImGui::Text("PS %u | CS %u | skipped %u | candidates %u | remaining %d",psReg.load(),csReg.load(),missReg.load(),unsigned(huntMasks.size()),pending);}
- if(!hunterStarted.load()){if(ImGui::Button("Start Temporal Hunter")){if(legion_log){fprintf(legion_log,"HUNTER manual registration ON; cache OFF\n");fflush(legion_log);}hunterStarted.store(true);}}
+ ImGui::TextUnformatted("Passive only | capture after kickoff");}}
  else {
  bool collectNow=collectCode.load();if(ImGui::Checkbox("Cache new shader bytecode",&collectNow)){collectCode.store(collectNow);if(legion_log){fprintf(legion_log,"HUNTER cache=%d\n",int(collectNow));fflush(legion_log);}}
  ImGui::TextUnformatted("Temporal Hunter - select the actual running mode (labels only)");
@@ -1034,7 +1034,7 @@ static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::Tex
 
 namespace recovery {
 struct Row {char type;uintptr_t list;uint64_t id,hash;unsigned x,y,z;};
-static Row rows[16384];
+static Row rows[65536];
 static unsigned used=0,lost=0;
 static std::mutex guard;
 static std::atomic<int> phase{0};
@@ -1042,7 +1042,7 @@ static void logrow(char type,command_list*c,uint64_t id=0,unsigned x=0,unsigned 
  if(phase.load()!=2)return;
  std::lock_guard<std::mutex> l(guard);
  if(phase.load()!=2)return;
- if(used>=16384){++lost;return;}
+ if(used>=65536){++lost;return;}
  uint64_t h=0;
  if(type=='B'){std::lock_guard<std::mutex> r(registryMx);auto it=hashes.find(id);if(it!=hashes.end())h=it->second;}
  rows[used++]={type,reinterpret_cast<uintptr_t>(c),id,h,x,y,z};
@@ -1054,8 +1054,12 @@ static void clearlist(command_list*c){logrow('X',c);}
 static bool draw(command_list*c,uint32_t n,uint32_t k,uint32_t,uint32_t){logrow('D',c,0,n,k);return false;}
 static bool idx(command_list*c,uint32_t n,uint32_t k,uint32_t,int32_t,uint32_t){logrow('I',c,0,n,k);return false;}
 static bool cs(command_list*c,uint32_t x,uint32_t y,uint32_t z){logrow('C',c,0,x,y,z);return false;}
+static void transitions(command_list*c,uint32_t n,const resource*res,const resource_usage*before,const resource_usage*after){
+ if(phase.load()!=2||!res||!before||!after)return;
+ for(unsigned i=0;i<n;i++)logrow('T',c,res[i].handle,unsigned(before[i]),unsigned(after[i]));
+}
 static void ui(effect_runtime*){
- ImGui::TextUnformatted("FC27 v0.32 | TAA / pre-HUD");
+ ImGui::TextUnformatted("FC27 v0.33 | TAA / pre-HUD");
  if(!hunterStarted.load()&&ImGui::Button("Track new shader hashes"))hunterStarted.store(true);
  if(!phase.load()&&ImGui::Button("Capture next frame"))phase.store(1);
  ImGui::Text("Hashes %s | phase %d",hunterStarted.load()?"on":"off",phase.load());
@@ -1066,6 +1070,28 @@ static void tick(effect_runtime*){
  if(phase.load()==1){used=lost=0;phase.store(2);return;}
  phase.store(0);
  if(!legion_log)return;
+ struct State{uint64_t p=0,rt=0,last=0;unsigned reads=0;};
+ struct Hit{unsigned score,i;State st;};
+ std::unordered_map<uintptr_t,State> states;
+ std::vector<Hit> hits;
+ for(unsigned i=0;i<used;i++){
+ auto &r=rows[i];auto &st=states[r.list];
+ if(r.type=='X'){st=State{};continue;}
+ if(r.type=='B')st.p=r.id;
+ if(r.type=='R')st.rt=r.id;
+ if(r.type=='T'){st.last=r.id;if(r.y&unsigned(resource_usage::shader_resource))++st.reads;}
+ if(r.type=='C'||r.type=='D'||r.type=='I'){
+ unsigned score=0;
+ if(r.type=='C'&&r.z==1&&r.x>=40&&r.y>=20)score=40+unsigned(r.x>r.y)*10+std::min(20u,st.reads*4u);
+ if(r.type!='C'&&st.rt&&r.y==1&&(r.x==3||r.x==6))score=r.x==3?35:25;
+ if(score)hits.push_back({score,i,st});
+ st.reads=0;
+ }}
+ std::stable_sort(hits.begin(),hits.end(),[](const Hit&a,const Hit&b){return a.score>b.score;});
+ fprintf(legion_log,"Ranked heuristics: T=resource before/after; last transition is not a confirmed binding\n");
+ unsigned nc=0,nd=0;
+ for(auto &h:hits){auto &r=rows[h.i];if((r.type=='C'?nc++:nd++)>=48)continue;
+ fprintf(legion_log,"CAND %c row=%u score=%u pso=%llx rtv=%llx last=%llx reads=%u xyz=%u,%u,%u\n",r.type,h.i,h.score,(unsigned long long)h.st.p,(unsigned long long)h.st.rt,(unsigned long long)h.st.last,h.st.reads,r.x,r.y,r.z);}
  fprintf(legion_log,"Capture rows=%u dropped=%u | type list id hash x y z\n",used,lost);
  for(unsigned i=0;i<used;i++){auto &r=rows[i];fprintf(legion_log,"%c %llx %llx %016llx %u %u %u\n",r.type,(unsigned long long)r.list,(unsigned long long)r.id,(unsigned long long)r.hash,r.x,r.y,r.z);}
  fflush(legion_log);
@@ -1074,10 +1100,9 @@ static void tick(effect_runtime*){
 BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
  wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.32 TAA / pre-HUD | no Present fallback\nMetadata trace idle; shader hashes opt-in\n");fflush(legion_log);}
+ if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.33 TAA / pre-HUD | no Present fallback\nMetadata trace idle; shader callbacks disabled\n");fflush(legion_log);}
  using reshade::addon_event;
- reshade::register_event<addon_event::init_pipeline>(remember);
- reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
+ reshade::register_event<addon_event::barrier>(recovery::transitions);
  reshade::register_event<addon_event::bind_pipeline>(recovery::bound);
  reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(recovery::rt);
  reshade::register_event<addon_event::execute_command_list>(recovery::submit);
