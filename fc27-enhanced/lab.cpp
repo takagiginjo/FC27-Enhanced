@@ -23,7 +23,7 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION="Resource Hunter v0.40"
 static FILE* legion_log=nullptr;
 static std::vector<unsigned char> replacement;
 static uint64_t fingerprint(const void*p,size_t n){uint64_t h=14695981039346656037ull;auto b=(const unsigned char*)p;while(n--){h^=*b++;h*=1099511628211ull;}return h;}
-static bool replace_color(device*d,pipeline_layout,uint32_t n,pipeline_subobject* sub){
+static bool replace_color(device*d,pipeline_layout,uint32_t n,const pipeline_subobject* sub){
  if(d->get_api()!=device_api::d3d12||replacement.empty())return false;
  bool changed=false;
  for(uint32_t i=0;i<n;i++)if(sub[i].type==pipeline_subobject_type::compute_shader&&sub[i].count==1&&sub[i].data){
