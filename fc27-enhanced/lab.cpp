@@ -23,20 +23,20 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.46 - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.47 - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
 constexpr uint64_t rgb_hash=0x64d8470e58c0a529ull;
 constexpr size_t limit_per_device=512;
 using Bytes=std::vector<unsigned char>;
-using Values=std::array<int,9>; // 100 units per slider value
+using Values=std::array<int,10>; // 100 units per slider value
 constexpr Values neutral={0,100,100,0,0,0,0};
 constexpr Values preset={0,100,100,22,25,25,0,0,0};
-constexpr const wchar_t *keys[]={L"Exposure",L"Saturation",L"Contrast",L"Vignette",L"Defocus",L"CA",L"Tonemap",L"Bloom",L"Mountain"};
-constexpr const wchar_t *defines[]={L"EXPOSURE_I",L"SATURATION_I",L"CONTRAST_I",L"VIGNETTE_I",L"DEFOCUS_I",L"CA_I",L"TONEMAP_I",L"BLOOM_I",L"MOUNTAIN_I"};
-constexpr int mins[]={-200,0,0,0,0,0,0,0,0};
-constexpr int maxs[]={200,200,200,100,250,250,100,100,100};
+constexpr const wchar_t *keys[]={L"Exposure",L"Saturation",L"Contrast",L"Vignette",L"Defocus",L"CA",L"Tonemap",L"Bloom",L"Mountain",L"Dehalo"};
+constexpr const wchar_t *defines[]={L"EXPOSURE_I",L"SATURATION_I",L"CONTRAST_I",L"VIGNETTE_I",L"DEFOCUS_I",L"CA_I",L"TONEMAP_I",L"BLOOM_I",L"MOUNTAIN_I",L"DEHALO_I"};
+constexpr int mins[]={-200,0,0,0,0,0,0,0,0,0};
+constexpr int maxs[]={200,200,200,100,250,250,100,100,100,100};
 
 static std::wstring folder, ini_path;
 static FILE *log_file=nullptr;
@@ -74,6 +74,16 @@ static bool load_compiler(){
     }
     return true;
 }
+static const std::string compensated=[](){
+std::string h=color_source;
+auto pos=h.find("float3 visual=rgb;");
+if(pos!=std::string::npos)h.insert(pos+18,R"FX(
+#if DEHALO_I > 0
+float2 dx=float2(b.x,0),dy=float2(0,b.y);
+float3 avg4=(t0.SampleLevel(s0,uv+dx,mip).rgb+t0.SampleLevel(s0,uv-dx,mip).rgb+t0.SampleLevel(s0,uv+dy,mip).rgb+t0.SampleLevel(s0,uv-dy,mip).rgb)*0.25;
+visual+=clamp(avg4-rgb,-0.08,0.08)*(DEHALO_I*0.006);
+#endif
+)FX");return h;}();
 static Bytes compile(const char *source,const wchar_t* entry,const wchar_t* profile,const Values* values=nullptr){
     std::lock_guard<std::mutex> lock(compiler_mutex);
     shader_error.clear();
@@ -126,7 +136,7 @@ static void read_ini(){
     for(size_t i=0;i<ui_values.size();++i)
         ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],neutral[i],ini_path.c_str())),mins[i],maxs[i]);
     ui_enabled=false;
-    ui_sharp=GetPrivateProfileIntW(L"Graphics",L"RemoveSharpening",0,ini_path.c_str())!=0;
+    ui_sharp=false;
     enabled.store(ui_enabled);remove_sharp.store(ui_sharp);
     pending=false;last_change=0;
 }
@@ -157,21 +167,8 @@ static void init_device(device *d){
     if(d->get_api()!=device_api::d3d12)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
     devices.try_emplace(d);
-    if(remove_sharp.load()&&!sharpen_compiled){
-sharpen_compiled=true;
-packed_shader=compile(sharpen_source,L"Packed",L"ps_6_0");
-rgb_shader=compile(sharpen_source,L"Rgb",L"ps_6_0");}
+    log("Native sharpen hooks disabled");
 }
-static bool suppress(device*d,pipeline_layout,uint32_t n,const pipeline_subobject* subs){
-if(!remove_sharp.load()||d->get_api()!=device_api::d3d12)return false;
-for(uint32_t i=0;i<n;i++){
-auto &sub=subs[i];if(sub.type!=pipeline_subobject_type::pixel_shader||sub.count!=1||!sub.data)continue;
-auto sh=static_cast<shader_desc*>(sub.data);if(!sh->code)continue;
-auto h=fingerprint(sh->code,sh->code_size);if(h!=packed_hash&&h!=rgb_hash)continue;
-auto &code=h==packed_hash?packed_shader:rgb_shader;if(code.empty())continue;
-sh->code=code.data();sh->code_size=code.size();log("Sharpen replacement requested",h);
-if(h==packed_hash)++packed_hits;else ++rgb_hits;return true;}
-return false;}
 static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
     if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
     uint64_t hash=0;uint32_t slot=0;
@@ -227,7 +224,7 @@ static void apply_values(){
     if(ui_values==applied&&ui_values==neutral)return;
     Bytes code;
     if(ui_values!=neutral){
-        code=compile(color_source,L"csSingleMip",L"cs_6_0",&ui_values);
+        code=compile(compensated.c_str(),L"csSingleMip",L"cs_6_0",&ui_values);
         if(code.empty()){ui_status="Shader compile failed; previous settings retained. See log.";return;}
     }
     std::unique_lock<std::shared_mutex> lk(state_mutex);
@@ -252,10 +249,10 @@ static void apply_values(){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.46");
+    ImGui::TextUnformatted("FC27 Enhanced v0.47");
     if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
-    if(ImGui::Checkbox("Suppress native sharpening (restart required)",&ui_sharp))save_ini();
-    const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend","Highlight bloom","Mountain Morning inspired"};
+
+    const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend","Highlight bloom","Mountain Morning inspired","Sharpen compensation"};
     bool changed=false;
     for(size_t i=0;i<ui_values.size();++i){
         float v=ui_values[i]*0.01f;
@@ -271,8 +268,8 @@ static void overlay(effect_runtime*rt){
     ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
     ImGui::Separator();
     ImGui::Text("Native color: %llu matched / %llu replaced",(unsigned long long)color_seen.load(),(unsigned long long)color_hits.load());
-    ImGui::Text("Packed sharpen: %llu stock tracked / %llu replacement requests",(unsigned long long)packed_seen.load(),(unsigned long long)packed_hits.load());
-    ImGui::Text("RGB sharpen: %llu stock tracked / %llu replacement requests",(unsigned long long)rgb_seen.load(),(unsigned long long)rgb_hits.load());
+
+
     ImGui::Text("PSO creation failures: %u",failures.load());
     ImGui::TextUnformatted("DLSS/TAA and motion vectors unchanged.");
 }
@@ -284,12 +281,12 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.46");
+        log("FC27 Enhanced v0.47");
         read_ini();
         using reshade::addon_event;
         reshade::register_event<addon_event::init_device>(init_device);
         reshade::register_event<addon_event::destroy_device>(destroy_device);
-        reshade::register_event<addon_event::create_pipeline>(suppress);
+
         reshade::register_event<addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<addon_event::destroy_pipeline>(destroy_pipeline);
         reshade::register_event<addon_event::bind_pipeline>(bind);
