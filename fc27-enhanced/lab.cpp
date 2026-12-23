@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.50 probe - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.51 safe probe - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -164,17 +164,6 @@ static pipeline make_color(Match &m,const Bytes &code){
     retain(m.dev,p);log("Color PSO created",m.hash,p.handle);return p;
 }
 static unsigned diag=0;
-static void trace_layout(device*d,uint32_t count,const pipeline_layout_param* params,pipeline_layout layout){
- if(!params||d->get_api()!=device_api::d3d12)return;
- for(uint32_t i=0;i<count;++i){
- const auto &p=params[i];
- if(p.type!=pipeline_layout_param_type::descriptor_table||!p.descriptor_table.ranges)continue;
- for(uint32_t j=0;j<p.descriptor_table.count;++j){
- const auto&r=p.descriptor_table.ranges[j];char msg[256];
- std::snprintf(msg,sizeof(msg),"Layout param=%u type=%u offset=%u register=%u space=%u count=%u",i,unsigned(r.type),r.binding,r.dx_register_index,r.dx_register_space,r.count);
- log(msg,0,layout.handle);
- }}
-}
 static void init_device(device *d){
     if(d->get_api()!=device_api::d3d12)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
@@ -200,7 +189,7 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
     uint64_t hash=0;uint32_t slot=0;
     for(uint32_t i=0;i<count;i++){
         const auto &sub=subs[i];
-        if(sub.count!=1||!sub.data||(sub.type!=pipeline_subobject_type::compute_shader&&sub.type!=pipeline_subobject_type::pixel_shader))continue;
+        if(sub.count!=1||!sub.data||(sub.type!=pipeline_subobject_type::compute_shader))continue;
         const auto &s=*static_cast<const shader_desc*>(sub.data);
         if(!s.code||!s.code_size)continue;
         uint64_t h=fingerprint(s.code,s.code_size);
@@ -278,7 +267,7 @@ static void apply_values(){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.50 probe");
+    ImGui::TextUnformatted("FC27 Enhanced v0.51 safe probe");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
@@ -314,13 +303,12 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.50 probe");
+        log("FC27 Enhanced v0.51 safe probe");
         read_ini();
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
         log("Diagnostic mode (handle = mode)",0,diag);
         using reshade::addon_event;
-        if(diag)reshade::register_event<addon_event::init_pipeline_layout>(trace_layout);
         if(diag==1)reshade::register_event<addon_event::init_pipeline>(init_pipeline);
         if(diag>=2){
         reshade::register_event<addon_event::init_device>(init_device);
