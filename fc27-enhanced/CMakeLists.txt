@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FC27Enhanced LANGUAGES CXX)
+project(FC27Enhanced LANGUAGES C CXX)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/color.hlsl" COLOR_HLSL)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/sharpen.hlsl" SHARPEN_HLSL)
 configure_file(shaders.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/shaders.hpp" @ONLY)
@@ -9,3 +9,9 @@ target_include_directories(FC27Enhanced PRIVATE deps/reshade/include deps/reshad
 target_compile_definitions(FC27Enhanced PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(FC27Enhanced PRIVATE user32)
 set_target_properties(FC27Enhanced PROPERTIES OUTPUT_NAME "FC27-Enhanced" SUFFIX ".addon64")
+
+include(FetchContent)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(minhook GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git GIT_TAG v1.3.4 GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(minhook)
+target_link_libraries(FC27Enhanced PRIVATE minhook)
