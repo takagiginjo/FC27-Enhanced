@@ -25,7 +25,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.58a Sunshine probe";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.57 NGX execution probe";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -304,24 +304,7 @@ static void tick(effect_runtime *rt){
 }
 }
 
-static std::mutex sun_mutex;
-static std::atomic<bool> sun_enabled{false};
-static std::unordered_map<uint64_t,uint64_t> sun_hashes;
-struct SunBinding {uint64_t hash=0;bool replaced=false;};
-static thread_local command_list* sun_cmd=nullptr;
-static thread_local SunBinding sun_binding;
-static std::atomic<uint64_t> sun_color{0},sun_replaced{0};
-static void sun_dispatch(command_list*c,uint32_t x,uint32_t y,uint32_t z){
- if(!sun_enabled.load(std::memory_order_relaxed)||internal||sun_cmd!=c||!sun_binding.hash)return;
- if(sun_binding.hash==color_hash){++sun_color;if(sun_binding.replaced)++sun_replaced;}
- if(z!=1||x<100||y<60)return;
- static thread_local std::unordered_set<uint64_t> seen;
- uint64_t key=sun_binding.hash^(uint64_t(x)<<32)^uint64_t(y)^(sun_binding.replaced?1ULL<<63:0);
- if(seen.size()<2048&&seen.insert(key).second){
- char b[160];std::snprintf(b,sizeof(b),"Sunshine dispatch %u x %u x %u replaced=%d",x,y,z,int(sun_binding.replaced));log(b,sun_binding.hash);}
-}
 static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
- sun_dispatch(c,x,y,z);
  int i=selected52;if(i<0||last52!=c||internal)return false;
  static std::atomic<uint32_t> depths[2]{};
  static std::atomic<int> lastVariant{-1};
@@ -338,7 +321,7 @@ static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  log(b,i?0x68ac43c82edb9cbcULL:0x50d9c35dc75c882aULL,temporal[i].load());}
  return false;
 }
-static void reset52(command_list*c){if(last52==c)selected52=-1;if(sun_cmd==c)sun_binding={};}
+static void reset52(command_list*c){if(last52==c)selected52=-1;}
 static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
     if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
     if(!subs)return;
@@ -349,7 +332,6 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
         const auto &s=*static_cast<const shader_desc*>(sub.data);
         if(!s.code||!s.code_size)continue;
         uint64_t h=fingerprint(s.code,s.code_size);
-        if(diag==3){std::lock_guard<std::mutex> lk(sun_mutex);sun_hashes[p.handle]=h;}
         if(diag==3&&(h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL))temporal[h==0x50d9c35dc75c882aULL?0:1]=p.handle;
         if(h==color_hash||h==packed_hash||h==rgb_hash||h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL||h==0xeb7760bc74752baaULL)log("Target layout",h,layout.handle);
         if((sub.type==pipeline_subobject_type::compute_shader&&h==color_hash)||
@@ -370,7 +352,6 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
 }
 static void destroy_pipeline(device*,pipeline p){
     if(internal)return;
-    {std::lock_guard<std::mutex> lk(sun_mutex);sun_hashes.erase(p.handle);}
     for(auto &t:temporal){auto expected=p.handle;t.compare_exchange_strong(expected,0);}
     // Drop the lookup, but retain our PSO until device teardown.
     std::unique_lock<std::shared_mutex> lk(state_mutex);if(matches.erase(p.handle))log("Color destroyed",color_hash,p.handle);
@@ -385,7 +366,6 @@ static void destroy_device(device *d){
     Internal guard;for(auto p:owned)d->destroy_pipeline(p);
 }
 static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
-    if(sun_enabled.load(std::memory_order_relaxed)&&!internal&&(stages==pipeline_stage::all||stages==pipeline_stage::all_compute)){sun_cmd=cmd;sun_binding={};std::lock_guard<std::mutex> lk(sun_mutex);auto i=sun_hashes.find(p.handle);if(i!=sun_hashes.end())sun_binding.hash=i->second;}
     if(!internal){last52=cmd;selected52=!p.handle?-1:p.handle==temporal[0].load()?0:p.handle==temporal[1].load()?1:-1;}
     if(internal||!enabled.load(std::memory_order_relaxed)||!p.handle||
         (stages!=pipeline_stage::all&&stages!=pipeline_stage::all_graphics&&stages!=pipeline_stage::all_compute))return;
@@ -399,7 +379,7 @@ static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
     if(!color_hits.load())log("First color bind begin",m.hash,m.alt.handle);
     reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native())->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(m.alt.handle));
     if(!color_hits.load())log("First color bind returned",m.hash,m.alt.handle);
-    if(m.hash==color_hash){++color_hits;sun_binding.replaced=true;}else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
+    if(m.hash==color_hash)++color_hits;else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
 }
 static void apply_values(){
     pending=false;
@@ -515,7 +495,7 @@ static void auto_apply(effect_runtime*rt){
 static void present55(effect_runtime *rt){
  if(!main_runtime(rt))return;
  auto_apply(rt);
- if(rt&&rt->get_device()->get_api()==device_api::d3d12){static bool observe=GetPrivateProfileIntW(L"DLSS",L"ObserveNGX",0,ini_path.c_str())!=0;if(observe)ngx57::tick();}
+ if(rt&&rt->get_device()->get_api()==device_api::d3d12){static bool observe=GetPrivateProfileIntW(L"DLSS",L"ObserveNGX",1,ini_path.c_str())!=0;if(observe)ngx57::tick();}
  if(!quality::armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
  auto desc=rt->get_device()->get_resource_desc(rt->get_back_buffer(0));
  if(desc.texture.width==1920&&desc.texture.height==1080)quality::tick(rt);
@@ -523,11 +503,8 @@ static void present55(effect_runtime *rt){
 }
 static void overlay(effect_runtime*rt){
     if(!main_runtime(rt))return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.58a Sunshine probe");
+    ImGui::TextUnformatted("FC27 Enhanced v0.57 NGX execution probe");
     ImGui::Text("Diagnostic mode %u",diag);
-    bool capture=sun_enabled.load();
-    if(ImGui::Checkbox("Sunshine capture (enable after kickoff)",&capture)){sun_enabled.store(capture);log(capture?"Sunshine capture enabled":"Sunshine capture disabled");}
-    ImGui::Text("Color dispatches: %llu / replaced %llu",(unsigned long long)sun_color.load(),(unsigned long long)sun_replaced.load());
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
         static uint64_t prev[2]={};
@@ -570,7 +547,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.58a Sunshine probe");
+        log("FC27 Enhanced v0.57 NGX execution probe");
         read_ini();
         quality::armed.store(false); // observation only, ignore legacy setting
         // Pin addon because NGX detours remain active until process exit.
