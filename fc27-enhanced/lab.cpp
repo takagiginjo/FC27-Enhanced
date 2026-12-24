@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <MinHook.h>
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
@@ -24,7 +25,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.56 experimental Quality";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.57 NGX execution probe";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -410,6 +411,44 @@ static void apply_values(){
 }
 struct NVSDK_NGX_Parameter;
 static std::atomic<int> ngx53{0};
+
+// Observe actual NGX calls, preserving arguments and return codes.
+namespace ngx57 {
+using Create=int (__cdecl *)(ID3D12GraphicsCommandList*,int,void*,void**);
+using Eval=int (__cdecl *)(ID3D12GraphicsCommandList*,const void*,const void*,void*);
+using Release=int (__cdecl *)(void*);
+static Create create=nullptr;static Eval eval=nullptr;static Release release=nullptr;
+static std::atomic<uint64_t> nc{0},ne{0},nr{0};
+static std::mutex install_mutex;
+static bool installed=false,attempted=false;
+static int __cdecl on_create(ID3D12GraphicsCommandList* c,int feature,void* p,void** h){
+ int rc=create(c,feature,p,h);++nc;
+ char msg[128];std::snprintf(msg,sizeof(msg),"NGX CreateFeature feature=%d result=%08x",feature,unsigned(rc));
+ log(msg,0,rc==1&&h?reinterpret_cast<uintptr_t>(*h):0);return rc;
+}
+static int __cdecl on_eval(ID3D12GraphicsCommandList* c,const void* h,const void* p,void* cb){
+ int rc=eval(c,h,p,cb);auto n=++ne;
+ if(n<=4||n%600==0||rc!=1){char msg[128];std::snprintf(msg,sizeof(msg),"NGX EvaluateFeature call=%llu result=%08x",(unsigned long long)n,unsigned(rc));log(msg,0,reinterpret_cast<uintptr_t>(h));}return rc;
+}
+static int __cdecl on_release(void* h){int rc=release(h);++nr;log("NGX ReleaseFeature",unsigned(rc),reinterpret_cast<uintptr_t>(h));return rc;}
+static void tick(){
+ std::lock_guard<std::mutex> lk(install_mutex);
+ if(attempted)return;
+ HMODULE m=nullptr;if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN,L"_nvngx.dll",&m))return;
+ attempted=true;
+ auto init=MH_Initialize();if(init!=MH_OK&&init!=MH_ERROR_ALREADY_INITIALIZED){log("NGX hook initialization failed",init);return;}
+ auto hook=[&](const char* name,LPVOID detour,LPVOID* original){
+ auto target=reinterpret_cast<LPVOID>(GetProcAddress(m,name));if(!target){log(name,0);return;}
+ auto rc=MH_CreateHook(target,detour,original);if(rc==MH_OK)rc=MH_EnableHook(target);
+ log(name,unsigned(rc),reinterpret_cast<uintptr_t>(target));
+ };
+ hook("NVSDK_NGX_D3D12_CreateFeature",reinterpret_cast<LPVOID>(&on_create),reinterpret_cast<LPVOID*>(&create));
+ hook("NVSDK_NGX_D3D12_EvaluateFeature",reinterpret_cast<LPVOID>(&on_eval),reinterpret_cast<LPVOID*>(&eval));
+ hook("NVSDK_NGX_D3D12_ReleaseFeature",reinterpret_cast<LPVOID>(&on_release),reinterpret_cast<LPVOID*>(&release));
+ installed=true;
+}
+}
+
 static void probe53(){
  static std::atomic<ULONGLONG> next{0};
  auto now=GetTickCount64(),due=next.load();
@@ -449,6 +488,7 @@ static void auto_apply(effect_runtime*rt){
 }
 static void present55(effect_runtime *rt){
  auto_apply(rt);
+ if(rt&&rt->get_device()->get_api()==device_api::d3d12){static bool observe=GetPrivateProfileIntW(L"DLSS",L"ObserveNGX",1,ini_path.c_str())!=0;if(observe)ngx57::tick();}
  if(!quality::armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
  auto desc=rt->get_device()->get_resource_desc(rt->get_back_buffer(0));
  if(desc.texture.width==1920&&desc.texture.height==1080)quality::tick(rt);
@@ -456,7 +496,7 @@ static void present55(effect_runtime *rt){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.56 experimental Quality");
+    ImGui::TextUnformatted("FC27 Enhanced v0.57 NGX execution probe");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
@@ -490,7 +530,7 @@ static void overlay(effect_runtime*rt){
 
 
     ImGui::Text("PSO creation failures: %u",failures.load());
-    ImGui::Text("Experimental Quality: %s",quality::armed.load()?quality::status:"off");
+    ImGui::Text("NGX calls: create %llu / evaluate %llu / release %llu",(unsigned long long)ngx57::nc.load(),(unsigned long long)ngx57::ne.load(),(unsigned long long)ngx57::nr.load());
 }
 }
 BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
@@ -500,9 +540,11 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.56 experimental Quality");
+        log("FC27 Enhanced v0.57 NGX execution probe");
         read_ini();
-        quality::armed.store(GetPrivateProfileIntW(L"DLSS",L"ExperimentalQuality",0,ini_path.c_str())==1);
+        quality::armed.store(false); // observation only, ignore legacy setting
+        // Pin addon because NGX detours remain active until process exit.
+        HMODULE pinned=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&ngx57::tick),&pinned);
         log("Experimental Quality armed",0,quality::armed.load());
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
