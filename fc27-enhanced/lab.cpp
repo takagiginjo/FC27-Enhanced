@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.52b adaptive temporal scope - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.53 DLSS host bridge - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -286,7 +286,37 @@ static void apply_values(){
     save_ini();
     log("Graphics values applied",color_hash);
 }
+struct NVSDK_NGX_Parameter;
+static std::atomic<int> ngx53{0};
+static void probe53(){
+ static std::atomic<ULONGLONG> next{0};
+ auto now=GetTickCount64(),due=next.load();
+ if(ngx53.load()==3||now<due||!next.compare_exchange_strong(due,now+5000))return;
+ static bool opt=GetPrivateProfileIntW(L"DLSS",L"ProbeHost",0,ini_path.c_str())!=0;
+ using Query=int (__cdecl *)(NVSDK_NGX_Parameter**);
+ using Release=int (__cdecl *)(NVSDK_NGX_Parameter*);
+ for(auto name:{L"_nvngx.dll",L"nvngx.dll",L"nvngx_dlss.dll"}){
+ HMODULE mod=nullptr;if(!GetModuleHandleExW(0,name,&mod))continue;
+ auto q=reinterpret_cast<Query>(GetProcAddress(mod,"NVSDK_NGX_D3D12_GetCapabilityParameters"));
+ auto freeParams=reinterpret_cast<Release>(GetProcAddress(mod,"NVSDK_NGX_D3D12_DestroyParameters"));
+ auto ev=GetProcAddress(mod,"NVSDK_NGX_D3D12_EvaluateFeature");
+ auto create=GetProcAddress(mod,"NVSDK_NGX_D3D12_CreateFeature");
+ char msg[180];std::snprintf(msg,sizeof(msg),"DLSS host %ls query=%d destroy=%d create=%d eval=%d",name,int(q!=nullptr),int(freeParams!=nullptr),int(create!=nullptr),int(ev!=nullptr));log(msg);
+ if(q&&freeParams){
+ ngx53.store(2);
+ if(opt){
+ NVSDK_NGX_Parameter *params=nullptr;
+ auto hr=q(&params);log("DLSS host capability query result",unsigned(hr));
+ if(hr==1&&params){auto rc=freeParams(params);log("DLSS parameter release",unsigned(rc));ngx53.store(3);}
+ }
+ FreeLibrary(mod);return;
+ }
+ FreeLibrary(mod);
+ }
+ if(ngx53.exchange(1)==0)log("DLSS host query exports unavailable; native temporal retained");
+}
 static void auto52(effect_runtime*rt){
+ if(diag==3&&rt->get_device()->get_api()==device_api::d3d12&&counts52[0].load()>120)probe53();
  if(diag!=3||!ui_enabled||!pending||rt->get_device()->get_api()!=device_api::d3d12||GetTickCount64()-last_change<160)return;
  {std::shared_lock<std::shared_mutex> lk(state_mutex);if(matches.empty())return;}
  apply_values();
@@ -319,6 +349,7 @@ static void overlay(effect_runtime*rt){
     ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
     if(changed){pending=true;last_change=GetTickCount64();}
     auto52(rt);
+    ImGui::Text("DLSS host: %s | Native TAA retained",ngx53==3?"query succeeded":ngx53==2?"exports found":ngx53==1?"no query API":"waiting");
     if(ui_enabled&&ImGui::Button("Apply now"))apply_values();
     ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
     ImGui::Separator();
