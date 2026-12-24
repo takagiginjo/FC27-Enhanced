@@ -1,7 +1,7 @@
-name: FC27 Enhanced v0.58a
+name: FC27 Sunshine Diagnostic
 on:
   push:
-    branches: [experiment/v0.32-probes]
+    branches: [experiment/sunshine-diagnostic]
   workflow_dispatch:
 jobs:
   build:
@@ -46,9 +46,9 @@ jobs:
           Hooks install after the NGX host appears during present; earlier calls may be missed.
           Set ObserveNGX=0 and restart if unstable.
           Send FC27-Enhanced.log and ReShade.log after play.
-          '@ | Set-Content package/INSTALL-v058a.txt
+          '@ | Set-Content package/INSTALL-Sunshine-Diagnostic.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v058a
+          name: FC27-Enhanced-Sunshine-Diagnostic
           path: package/
           if-no-files-found: error
