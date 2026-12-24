@@ -1,4 +1,4 @@
-name: FC27 Enhanced v0.44
+name: FC27 Enhanced v0.54
 on:
   push:
     branches: [experiment/v0.32-probes]
@@ -38,9 +38,9 @@ jobs:
           Copy-Item build-lab/Release/FC27-Enhanced.addon64 package/
           Copy-Item fc27-enhanced/deps/dxc/bin/x64/dxcompiler.dll,fc27-enhanced/deps/dxc/bin/x64/dxil.dll package/FC27-DXC/
           Get-ChildItem fc27-enhanced/deps/dxc -File | Where-Object { $_.Name -match 'LICENSE|NOTICE' } | Copy-Item -Destination package/FC27-DXC/
-          Copy-Item fc27-enhanced/INSTALL-v044.txt package/
+          Copy-Item fc27-enhanced/INSTALL-v054.txt package/
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v044
+          name: FC27-Enhanced-v054
           path: package/
           if-no-files-found: error
