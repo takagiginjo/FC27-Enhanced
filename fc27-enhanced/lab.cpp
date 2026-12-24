@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.51 safe probe - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.52 temporal scope - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -183,6 +183,16 @@ auto &code=h==packed_hash?packed_shader:rgb_shader;if(code.empty())continue;
 sh->code=code.data();sh->code_size=code.size();log("Sharpen replacement requested",h,layout.handle);
 if(h==packed_hash)++packed_hits;else ++rgb_hits;return true;}
 return false;}
+static std::atomic<uint64_t> temporal[2]{},counts52[2]{},dims52[2]{};
+static thread_local command_list* last52=nullptr;
+static thread_local int selected52=-1;
+static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
+ int i=selected52;if(i<0||last52!=c||internal)return false;
+ auto n=++counts52[i];dims52[i]=(uint64_t(x)<<32)|y;
+ if(n<=4){char b[128];std::snprintf(b,sizeof(b),"Temporal %d dispatch %u x %u x %u",i,x,y,z);log(b,0,temporal[i].load());}
+ return false;
+}
+static void reset52(command_list*c){if(last52==c)selected52=-1;}
 static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
     if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
     if(!subs)return;
@@ -193,6 +203,7 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
         const auto &s=*static_cast<const shader_desc*>(sub.data);
         if(!s.code||!s.code_size)continue;
         uint64_t h=fingerprint(s.code,s.code_size);
+        if(diag==3&&(h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL))temporal[h==0x50d9c35dc75c882aULL?0:1]=p.handle;
         if(h==color_hash||h==packed_hash||h==rgb_hash||h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL||h==0xeb7760bc74752baaULL)log("Target layout",h,layout.handle);
         if((sub.type==pipeline_subobject_type::compute_shader&&h==color_hash)||
             (sub.type==pipeline_subobject_type::pixel_shader&&(h==packed_hash||h==rgb_hash))){hash=h;slot=i;break;}
@@ -210,6 +221,7 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
 }
 static void destroy_pipeline(device*,pipeline p){
     if(internal)return;
+    for(auto &t:temporal){auto expected=p.handle;t.compare_exchange_strong(expected,0);}
     // Drop the lookup, but retain our PSO until device teardown.
     std::unique_lock<std::shared_mutex> lk(state_mutex);if(matches.erase(p.handle))log("Color destroyed",color_hash,p.handle);
 }
@@ -223,6 +235,7 @@ static void destroy_device(device *d){
     Internal guard;for(auto p:owned)d->destroy_pipeline(p);
 }
 static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
+    if(!internal){last52=cmd;selected52=!p.handle?-1:p.handle==temporal[0].load()?0:p.handle==temporal[1].load()?1:-1;}
     if(internal||!enabled.load(std::memory_order_relaxed)||!p.handle||
         (stages!=pipeline_stage::all&&stages!=pipeline_stage::all_graphics&&stages!=pipeline_stage::all_compute))return;
     std::shared_lock<std::shared_mutex> lk(state_mutex);
@@ -267,9 +280,16 @@ static void apply_values(){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.51 safe probe");
+    ImGui::TextUnformatted("FC27 Enhanced v0.52 temporal scope");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
+    if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
+        static uint64_t prev[2]={};
+        for(int i=0;i<2;i++){auto n=counts52[i].load(),d=dims52[i].load();
+        ImGui::Text("Resolve %d: %llu calls | groups %u x %u",i,(unsigned long long)n,unsigned(d>>32),unsigned(d));
+        ImGui::ProgressBar(n!=prev[i]?1.f:0.f,ImVec2(-1,12),n!=prev[i]?"Active":"Idle");prev[i]=n;}
+        ImGui::TextWrapped("Dispatch activity only, not pixel velocity.");
+    }
     if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
 
     if(ImGui::Checkbox("Suppress native sharpening (restart required)",&ui_sharp))save_ini();
@@ -303,7 +323,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.51 safe probe");
+        log("FC27 Enhanced v0.52 temporal scope");
         read_ini();
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
@@ -319,6 +339,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         }
         if(diag==3&&remove_sharp.load())reshade::register_event<addon_event::create_pipeline>(suppress);
         if(diag==3)reshade::register_event<addon_event::bind_pipeline>(bind);
+        if(diag==3){reshade::register_event<addon_event::dispatch>(dispatch52);reshade::register_event<addon_event::reset_command_list>(reset52);}
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
         reshade::unregister_overlay("FC27 Enhanced",overlay);
