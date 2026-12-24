@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.52a auto temporal scope - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.52b adaptive temporal scope - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -188,8 +188,16 @@ static thread_local command_list* last52=nullptr;
 static thread_local int selected52=-1;
 static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  int i=selected52;if(i<0||last52!=c||internal)return false;
- auto n=++counts52[i];dims52[i]=(uint64_t(x)<<32)|y;
- if(n<=4){char b[128];std::snprintf(b,sizeof(b),"Temporal %d dispatch %u x %u x %u",i,x,y,z);log(b,0,temporal[i].load());}
+ static std::atomic<uint32_t> depths[2]{};
+ static std::atomic<int> lastVariant{-1};
+ auto n=++counts52[i];
+ const uint64_t xy=(uint64_t(x)<<32)|y;
+ auto old=dims52[i].exchange(xy);
+ auto oz=depths[i].exchange(z);
+ auto prev=lastVariant.exchange(i);
+ if(n<=4||old!=xy||oz!=z||prev!=i||n%600==0){
+ char b[192];std::snprintf(b,sizeof(b),"Temporal %d dispatch %u x %u x %u call=%llu %s",i,x,y,z,(unsigned long long)n,old!=xy||oz!=z?"dimensions changed":prev!=i?"variant switch":"sample");
+ log(b,i?0x68ac43c82edb9cbcULL:0x50d9c35dc75c882aULL,temporal[i].load());}
  return false;
 }
 static void reset52(command_list*c){if(last52==c)selected52=-1;}
@@ -285,7 +293,7 @@ static void auto52(effect_runtime*rt){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.52a auto temporal scope");
+    ImGui::TextUnformatted("FC27 Enhanced v0.52b adaptive temporal scope");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
@@ -328,7 +336,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.52a auto temporal scope");
+        log("FC27 Enhanced v0.52b adaptive temporal scope");
         read_ini();
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
