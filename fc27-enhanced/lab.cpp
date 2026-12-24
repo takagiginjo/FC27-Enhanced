@@ -23,7 +23,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.52 temporal scope - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.52a auto temporal scope - native scene graphics";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -134,15 +134,15 @@ static ULONGLONG last_change=0;
 
 static void read_ini(){
     for(size_t i=0;i<ui_values.size();++i)
-        ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],neutral[i],ini_path.c_str())),mins[i],maxs[i]);
-    ui_enabled=false;
+        ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],preset[i],ini_path.c_str())),mins[i],maxs[i]);
+    ui_enabled=GetPrivateProfileIntW(L"Graphics",L"Enabled",1,ini_path.c_str())!=0;
     ui_sharp=GetPrivateProfileIntW(L"Graphics",L"RemoveSharpening",0,ini_path.c_str())!=0;
     enabled.store(ui_enabled);remove_sharp.store(ui_sharp);
-    pending=false;last_change=0;
+    pending=ui_values!=neutral;last_change=GetTickCount64();
 }
 static void save_ini(){
     for(size_t i=0;i<ui_values.size();++i)
-        WritePrivateProfileStringW(L"Graphics",keys[i],std::to_wstring(applied[i]).c_str(),ini_path.c_str());
+        WritePrivateProfileStringW(L"Graphics",keys[i],std::to_wstring((pending?ui_values:applied)[i]).c_str(),ini_path.c_str());
     WritePrivateProfileStringW(L"Graphics",L"Enabled",ui_enabled?L"1":L"0",ini_path.c_str());
     WritePrivateProfileStringW(L"Graphics",L"RemoveSharpening",ui_sharp?L"1":L"0",ini_path.c_str());
 }
@@ -278,9 +278,14 @@ static void apply_values(){
     save_ini();
     log("Graphics values applied",color_hash);
 }
+static void auto52(effect_runtime*rt){
+ if(diag!=3||!ui_enabled||!pending||rt->get_device()->get_api()!=device_api::d3d12||GetTickCount64()-last_change<160)return;
+ {std::shared_lock<std::shared_mutex> lk(state_mutex);if(matches.empty())return;}
+ apply_values();
+}
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.52 temporal scope");
+    ImGui::TextUnformatted("FC27 Enhanced v0.52a auto temporal scope");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
@@ -290,7 +295,7 @@ static void overlay(effect_runtime*rt){
         ImGui::ProgressBar(n!=prev[i]?1.f:0.f,ImVec2(-1,12),n!=prev[i]?"Active":"Idle");prev[i]=n;}
         ImGui::TextWrapped("Dispatch activity only, not pixel velocity.");
     }
-    if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);save_ini();}
+    if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);if(ui_enabled&&ui_values!=applied)pending=true;save_ini();}
 
     if(ImGui::Checkbox("Suppress native sharpening (restart required)",&ui_sharp))save_ini();
     ImGui::Text("Sharpen replacement requests: packed %llu / RGB %llu",(unsigned long long)packed_hits.load(),(unsigned long long)rgb_hits.load());
@@ -305,7 +310,7 @@ static void overlay(effect_runtime*rt){
     if(ImGui::Button("Neutral / stock")){ui_values=neutral;changed=true;}
     ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
     if(changed){pending=true;last_change=GetTickCount64();}
-    if(ui_enabled&&pending&&GetTickCount64()-last_change>=160)apply_values();
+    auto52(rt);
     if(ui_enabled&&ImGui::Button("Apply now"))apply_values();
     ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
     ImGui::Separator();
@@ -323,7 +328,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.52 temporal scope");
+        log("FC27 Enhanced v0.52a auto temporal scope");
         read_ini();
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
@@ -340,6 +345,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(diag==3&&remove_sharp.load())reshade::register_event<addon_event::create_pipeline>(suppress);
         if(diag==3)reshade::register_event<addon_event::bind_pipeline>(bind);
         if(diag==3){reshade::register_event<addon_event::dispatch>(dispatch52);reshade::register_event<addon_event::reset_command_list>(reset52);}
+        if(diag==3)reshade::register_event<addon_event::reshade_begin_effects>([](effect_runtime*rt, command_list*, resource_view, resource_view){auto52(rt);});
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
         reshade::unregister_overlay("FC27 Enhanced",overlay);
