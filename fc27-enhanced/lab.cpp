@@ -231,6 +231,8 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
     m.root=reinterpret_cast<ID3D12RootSignature*>(layout.handle);
     log("Native shader matched",hash,p.handle);
     ++color_seen;
+    // Carry the active preset onto pipelines created after startup (match intro, replay, resolution changes).
+    if(!active_color.empty())m.alt=make_color(m,active_color);
     matches.emplace(p.handle,std::move(m));
 }
 static void destroy_pipeline(device*,pipeline p){
