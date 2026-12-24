@@ -402,7 +402,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
         reshade::unregister_overlay("FC27 Enhanced",overlay);
-        reshade::unregister_event<addon_event::reshade_present>(auto_apply);
+        reshade::unregister_event<reshade::addon_event::reshade_present>(auto_apply);
         reshade::unregister_addon(mod);
         if(log_file){std::fclose(log_file);log_file=nullptr;}
     }
