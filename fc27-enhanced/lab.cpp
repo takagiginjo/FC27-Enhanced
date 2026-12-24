@@ -10,6 +10,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
 #include <atomic>
@@ -23,7 +24,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.53 DLSS host bridge - native scene graphics";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.54 startup activation and DLSS probe";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -184,6 +185,9 @@ sh->code=code.data();sh->code_size=code.size();log("Sharpen replacement requeste
 if(h==packed_hash)++packed_hits;else ++rgb_hits;return true;}
 return false;}
 static std::atomic<uint64_t> temporal[2]{},counts52[2]{},dims52[2]{};
+static std::mutex dispatch_shape_mutex;
+static std::unordered_set<uint64_t> dispatch_shapes;
+static std::atomic<bool> waiting_for_scene_logged{false};
 static thread_local command_list* last52=nullptr;
 static thread_local int selected52=-1;
 static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
@@ -195,7 +199,9 @@ static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  auto old=dims52[i].exchange(xy);
  auto oz=depths[i].exchange(z);
  auto prev=lastVariant.exchange(i);
- if(n<=4||old!=xy||oz!=z||prev!=i||n%600==0){
+ uint64_t shape=(uint64_t(i)<<62)^(uint64_t(x)<<32)^(uint64_t(y)<<1)^uint64_t(z);
+ bool first_shape=false;{std::lock_guard<std::mutex> lk(dispatch_shape_mutex);first_shape=dispatch_shapes.insert(shape).second;}
+ if(n<=4||first_shape||n%1200==0){
  char b[192];std::snprintf(b,sizeof(b),"Temporal %d dispatch %u x %u x %u call=%llu %s",i,x,y,z,(unsigned long long)n,old!=xy||oz!=z?"dimensions changed":prev!=i?"variant switch":"sample");
  log(b,i?0x68ac43c82edb9cbcULL:0x50d9c35dc75c882aULL,temporal[i].load());}
  return false;
@@ -315,15 +321,19 @@ static void probe53(){
  }
  if(ngx53.exchange(1)==0)log("DLSS host query exports unavailable; native temporal retained");
 }
-static void auto52(effect_runtime*rt){
- if(diag==3&&rt->get_device()->get_api()==device_api::d3d12&&counts52[0].load()>120)probe53();
- if(diag!=3||!ui_enabled||!pending||rt->get_device()->get_api()!=device_api::d3d12||GetTickCount64()-last_change<160)return;
- {std::shared_lock<std::shared_mutex> lk(state_mutex);if(matches.empty())return;}
+static void auto_apply(effect_runtime*rt){
+ if(!rt||diag!=3||rt->get_device()->get_api()!=device_api::d3d12)return;
+ if(counts52[0].load()>120||counts52[1].load()>120)probe53();
+ if(!ui_enabled||!pending||GetTickCount64()-last_change<160)return;
+ {std::shared_lock<std::shared_mutex> lk(state_mutex);if(matches.empty()){
+   if(!waiting_for_scene_logged.exchange(true))log("Startup graphics activation waiting for matched scene shader");
+   return;
+ }}
  apply_values();
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.52b adaptive temporal scope");
+    ImGui::TextUnformatted("FC27 Enhanced v0.54 startup activation + DLSS probe");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
@@ -348,7 +358,7 @@ static void overlay(effect_runtime*rt){
     if(ImGui::Button("Neutral / stock")){ui_values=neutral;changed=true;}
     ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
     if(changed){pending=true;last_change=GetTickCount64();}
-    auto52(rt);
+    auto_apply(rt);
     ImGui::Text("DLSS host: %s | Native TAA retained",ngx53==3?"query succeeded":ngx53==2?"exports found":ngx53==1?"no query API":"waiting");
     if(ui_enabled&&ImGui::Button("Apply now"))apply_values();
     ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
@@ -367,7 +377,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.52b adaptive temporal scope");
+        log("FC27 Enhanced v0.54 startup activation + DLSS probe");
         read_ini();
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
@@ -384,10 +394,15 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(diag==3&&remove_sharp.load())reshade::register_event<addon_event::create_pipeline>(suppress);
         if(diag==3)reshade::register_event<addon_event::bind_pipeline>(bind);
         if(diag==3){reshade::register_event<addon_event::dispatch>(dispatch52);reshade::register_event<addon_event::reset_command_list>(reset52);}
-        if(diag==3)reshade::register_event<addon_event::reshade_begin_effects>([](effect_runtime*rt, command_list*, resource_view, resource_view){auto52(rt);});
+        if(diag==3){
+            // Present runs even when the ReShade GUI is closed and no effect chain is active.
+            reshade::register_event<addon_event::reshade_present>(auto_apply);
+            reshade::register_event<addon_event::reshade_begin_effects>([](effect_runtime*rt, command_list*, resource_view, resource_view){auto_apply(rt);});
+        }
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
         reshade::unregister_overlay("FC27 Enhanced",overlay);
+        reshade::unregister_event<addon_event::reshade_present>(auto_apply);
         reshade::unregister_addon(mod);
         if(log_file){std::fclose(log_file);log_file=nullptr;}
     }
