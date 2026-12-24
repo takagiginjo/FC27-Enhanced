@@ -24,7 +24,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.54 startup activation and DLSS probe";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.55 experimental Quality";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -190,10 +190,112 @@ static std::unordered_set<uint64_t> dispatch_shapes;
 static std::atomic<bool> waiting_for_scene_logged{false};
 static thread_local command_list* last52=nullptr;
 static thread_local int selected52=-1;
+// FC27 0x6AEBFED2 only. Resolve the view flags from the engine's field table.
+namespace quality {
+using Address=uintptr_t;
+static Address base=0,end=0,cursor=0;
+static unsigned flags[3]{};
+static std::atomic<unsigned> samples{0};
+static std::atomic<bool> armed{false};
+static const char *status="Waiting for 67% at 1080p";
+static bool read(Address a,void *dst,size_t n){
+ SIZE_T got=0;
+ return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(a),dst,n,&got)&&got==n;
+}
+template<class T> static T get(Address a){T v{};read(a,&v,sizeof(v));return v;}
+static bool named(Address entry,const char *key){
+ auto s=get<Address>(entry);
+ char buf[64]{};
+ return s>=base&&s+64<=end&&read(s,buf,strlen(key)+1)&&!strcmp(buf,key);
+}
+static bool resolve(Address entry){
+ if(!named(entry,"TemporalUpsampleMode"))return false;
+ const char *names[]={"FinalPostEnable","SkyRenderEnable","DistortionEnable","FrameSynthesisMode","NvidiaFrameGenerationMode"};
+ unsigned offsets[5]{};
+ for(int dir:{-1,1})for(int j=1;j<300;j++){
+   Address f=entry+dir*j*32;
+   auto name=get<Address>(f),type=get<Address>(f+24);
+   unsigned off=get<unsigned>(f+16);
+   if(name<base||name>=end||type<base||type>=end||off>=744)break;
+   for(int k=0;k<5;k++)if(named(f,names[k]))offsets[k]=off;
+ }
+ if(offsets[3]!=448||offsets[4]!=368)return false;
+ for(int k=0;k<3;k++){if(offsets[k]<8)return false;flags[k]=offsets[k];}
+ return true;
+}
+static bool known(Address v){return v==base+0x96fbcf0||v==base+0xaed3ca0||v==base+0xaed3c70;}
+static bool valid(Address a,Address v,unsigned up,unsigned fs){
+ unsigned char data[744];
+ if(!read(a,data,sizeof(data)))return false;
+ auto word=[&](int n){unsigned x;memcpy(&x,data+n,4);return x;};
+ return !memcmp(data,&v,8)&&known(v)&&word(204)==up&&word(448)==fs&&word(368)==0
+   &&data[flags[0]]==1&&data[flags[1]]==1&&data[flags[2]]==1;
+}
+static bool change(Address a,Address v){
+ __try{
+   auto up=reinterpret_cast<volatile LONG*>(a+204);
+   auto fs=reinterpret_cast<volatile LONG*>(a+448);
+   if(!valid(a,v,0x804,0)||InterlockedCompareExchange(up,0x403,0x804)!=0x804)return false;
+   if(valid(a,v,0x403,0)&&InterlockedCompareExchange(fs,2,0)==0)return true;
+   if(get<Address>(a)==v&&*fs==0)InterlockedCompareExchange(up,0x804,0x403);
+ } __except(EXCEPTION_EXECUTE_HANDLER){}
+ return false;
+}
+static void tick(effect_runtime *rt){
+ static bool done=false,layout=false;
+ static unsigned stable=0,changed=0;
+ static ULONGLONG started=0;
+ static std::vector<std::pair<Address,Address>> pendingViews;
+ if(done||!armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
+ if(changed){done=true;return;}
+ if(!ui_enabled||!color_hits.load()||!samples.exchange(0)){stable=0;return;}
+ if(++stable<60)return;
+ if(!base){
+   base=Address(GetModuleHandleW(nullptr));
+   auto nt=base+get<unsigned>(base+60);
+   end=base+get<unsigned>(nt+80);
+   if(get<unsigned>(nt+8)!=0x6aebfed2||end<=base+0xaed3ca0||!GetModuleHandleW(L"_nvngx.dll")){
+     done=true;status="Build or NGX host mismatch";log(status);return;
+   }
+   cursor=base;started=GetTickCount64();status="Looking for main view";log("67% stable - checking engine layout");
+ }
+ if(GetTickCount64()-started>45000){done=true;status="Quality search timed out";log(status,0,changed);return;}
+ for(auto item:pendingViews)if(change(item.first,item.second)){
+   ++changed;log("Quality requested - settings readback (1 = matched)",0x403,valid(item.first,item.second,0x403,2));
+   status="Quality requested - evaluation unverified";
+ }
+ pendingViews.clear();if(changed){done=true;return;}
+ static std::vector<Address> block(32768);
+ for(int step=0;step<48;step++){
+   MEMORY_BASIC_INFORMATION m{};
+   if((!layout&&cursor>=end)||!VirtualQuery((void*)cursor,&m,sizeof(m))){
+     done=true;if(!changed)status=layout?"No eligible main view":"Field layout unavailable";
+     log(status,0,changed);return;
+   }
+   Address limit=Address(m.BaseAddress)+m.RegionSize;
+   if(limit<=cursor){done=true;return;}
+   if(m.State!=MEM_COMMIT||(m.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+      (layout?(m.Type!=MEM_PRIVATE||m.Protect!=PAGE_READWRITE):m.Type!=MEM_IMAGE)){cursor=limit;continue;}
+   size_t bytes=std::min<size_t>(limit-cursor,block.size()*8);
+   Address start=cursor;cursor+=bytes;
+   if(!read(start,block.data(),bytes))continue;
+   for(size_t i=0;i<bytes/8;i++){
+     auto a=start+i*8,v=block[i];
+     if(!layout){
+       if(unsigned(v)==204&&resolve(a-16)){layout=true;cursor=65536;log("Main view layout matched");return;}
+     }else if(!(a%16)&&known(v)&&valid(a,v,0x804,0)&&pendingViews.size()<32)
+       pendingViews.emplace_back(a,v);
+   }
+   if(!pendingViews.empty()||step>=7)return;
+ }
+}
+}
+
 static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  int i=selected52;if(i<0||last52!=c||internal)return false;
  static std::atomic<uint32_t> depths[2]{};
  static std::atomic<int> lastVariant{-1};
+ if(x==161&&y==91&&z==1)++quality::samples;
  auto n=++counts52[i];
  const uint64_t xy=(uint64_t(x)<<32)|y;
  auto old=dims52[i].exchange(xy);
@@ -333,9 +435,16 @@ static void auto_apply(effect_runtime*rt){
  }}
  apply_values();
 }
+static void present55(effect_runtime *rt){
+ auto_apply(rt);
+ if(!quality::armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
+ auto desc=rt->get_device()->get_resource_desc(rt->get_back_buffer(0));
+ if(desc.texture.width==1920&&desc.texture.height==1080)quality::tick(rt);
+ else quality::samples.store(0);
+}
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.54 startup activation + DLSS probe");
+    ImGui::TextUnformatted("FC27 Enhanced v0.55 experimental Quality");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
@@ -361,7 +470,7 @@ static void overlay(effect_runtime*rt){
     ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
     if(changed){pending=true;last_change=GetTickCount64();}
     auto_apply(rt);
-    ImGui::Text("DLSS host: %s | Native TAA retained",ngx53==3?"query succeeded":ngx53==2?"exports found":ngx53==1?"no query API":"waiting");
+    ImGui::Text("DLSS host: %s",ngx53==3?"query succeeded":ngx53==2?"exports found":ngx53==1?"no query API":"waiting");
     if(ui_enabled&&ImGui::Button("Apply now"))apply_values();
     ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
     ImGui::Separator();
@@ -369,7 +478,7 @@ static void overlay(effect_runtime*rt){
 
 
     ImGui::Text("PSO creation failures: %u",failures.load());
-    ImGui::TextUnformatted("DLSS/TAA and motion vectors unchanged.");
+    ImGui::Text("Experimental Quality: %s",quality::armed.load()?quality::status:"off");
 }
 }
 BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
@@ -379,8 +488,10 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.54 startup activation + DLSS probe");
+        log("FC27 Enhanced v0.55 experimental Quality");
         read_ini();
+        quality::armed.store(GetPrivateProfileIntW(L"DLSS",L"ExperimentalQuality",0,ini_path.c_str())==1);
+        log("Experimental Quality armed",0,quality::armed.load());
         diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
         if(diag>3)diag=0;
         log("Diagnostic mode (handle = mode)",0,diag);
@@ -398,13 +509,13 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(diag==3){reshade::register_event<addon_event::dispatch>(dispatch52);reshade::register_event<addon_event::reset_command_list>(reset52);}
         if(diag==3){
             // Present runs even when the ReShade GUI is closed and no effect chain is active.
-            reshade::register_event<addon_event::reshade_present>(auto_apply);
+            reshade::register_event<addon_event::reshade_present>(present55);
             reshade::register_event<addon_event::reshade_begin_effects>([](effect_runtime*rt, command_list*, resource_view, resource_view){auto_apply(rt);});
         }
         reshade::register_overlay("FC27 Enhanced",overlay);
     }else if(reason==DLL_PROCESS_DETACH){
         reshade::unregister_overlay("FC27 Enhanced",overlay);
-        reshade::unregister_event<reshade::addon_event::reshade_present>(auto_apply);
+        reshade::unregister_event<reshade::addon_event::reshade_present>(present55);
         reshade::unregister_addon(mod);
         if(log_file){std::fclose(log_file);log_file=nullptr;}
     }
