@@ -1,4 +1,4 @@
-name: FC27 Enhanced v0.54
+name: FC27 Enhanced v0.55
 on:
   push:
     branches: [experiment/v0.32-probes]
@@ -38,9 +38,18 @@ jobs:
           Copy-Item build-lab/Release/FC27-Enhanced.addon64 package/
           Copy-Item fc27-enhanced/deps/dxc/bin/x64/dxcompiler.dll,fc27-enhanced/deps/dxc/bin/x64/dxil.dll package/FC27-DXC/
           Get-ChildItem fc27-enhanced/deps/dxc -File | Where-Object { $_.Name -match 'LICENSE|NOTICE' } | Copy-Item -Destination package/FC27-DXC/
-          Copy-Item fc27-enhanced/INSTALL-v054.txt package/
+          @'
+FC27 Enhanced v0.55 experimental - close FC27 and DLSS Switch.
+Copy FC27-Enhanced.addon64 and FC27-DXC beside ReShade 6.8 full addon edition.
+Keep your INI. Under [DLSS] set ExperimentalQuality=1 to opt in.
+Use 1920x1080, 67% render scale, enabled enhancements and non-neutral preset.
+After 60 matching frames the addon attempts one batch of native settings changes.
+Settings can change again during scene transitions. Readback cannot verify evaluation.
+This may hitch or crash. To disable set ExperimentalQuality=0 and restart FC27.
+Send FC27-Enhanced.log and ReShade.log after play.
+'@ | Set-Content package/INSTALL-v055.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v054
+          name: FC27-Enhanced-v055
           path: package/
           if-no-files-found: error
