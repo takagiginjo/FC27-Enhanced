@@ -476,8 +476,14 @@ static void probe53(){
  }
  if(ngx53.exchange(1)==0)log("DLSS host query exports unavailable; native temporal retained");
 }
+static bool main_runtime(effect_runtime*rt){
+ if(!rt||!rt->get_device()||rt->get_device()->get_api()!=device_api::d3d12)return false;
+ auto buffer=rt->get_back_buffer(0);if(!buffer.handle)return false;
+ auto d=rt->get_device()->get_resource_desc(buffer);
+ return d.texture.width>=640&&d.texture.height>=360;
+}
 static void auto_apply(effect_runtime*rt){
- if(!rt||diag!=3||rt->get_device()->get_api()!=device_api::d3d12)return;
+ if(diag!=3||!main_runtime(rt))return;
  if(counts52[0].load()>120||counts52[1].load()>120)probe53();
  if(!ui_enabled||!pending||GetTickCount64()-last_change<160)return;
  {std::shared_lock<std::shared_mutex> lk(state_mutex);if(matches.empty()){
@@ -487,6 +493,7 @@ static void auto_apply(effect_runtime*rt){
  apply_values();
 }
 static void present55(effect_runtime *rt){
+ if(!main_runtime(rt))return;
  auto_apply(rt);
  if(rt&&rt->get_device()->get_api()==device_api::d3d12){static bool observe=GetPrivateProfileIntW(L"DLSS",L"ObserveNGX",1,ini_path.c_str())!=0;if(observe)ngx57::tick();}
  if(!quality::armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
@@ -495,7 +502,7 @@ static void present55(effect_runtime *rt){
  else quality::samples.store(0);
 }
 static void overlay(effect_runtime*rt){
-    if(rt->get_device()->get_api()!=device_api::d3d12)return;
+    if(!main_runtime(rt))return;
     ImGui::TextUnformatted("FC27 Enhanced v0.57 NGX execution probe");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
