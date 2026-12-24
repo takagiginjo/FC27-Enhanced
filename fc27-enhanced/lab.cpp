@@ -24,7 +24,7 @@
 using namespace reshade::api;
 using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.55 experimental Quality";
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.56 experimental Quality";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
@@ -245,11 +245,23 @@ static void tick(effect_runtime *rt){
  static bool done=false,layout=false;
  static unsigned stable=0,changed=0;
  static ULONGLONG started=0;
- static std::vector<std::pair<Address,Address>> pendingViews;
+ static std::vector<std::pair<Address,Address>> pendingViews, watched;
+ static ULONGLONG nextWatch=0;
+ static unsigned watchCount=0;
  if(done||!armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
- if(changed){done=true;return;}
- if(!ui_enabled||!color_hits.load()||!samples.exchange(0)){stable=0;return;}
- if(++stable<60)return;
+ if(changed){
+ auto now=GetTickCount64();if(now<nextWatch)return;nextWatch=now+1000;
+ for(auto item:watched){
+ unsigned up=0,fs=0;bool alive=get<Address>(item.first)==item.second;
+ bool readable=alive&&read(item.first+204,&up,4)&&read(item.first+448,&fs,4);
+ char msg[200];std::snprintf(msg,sizeof(msg),"Quality persistence sample=%u readable=%d up=%x fs=%u vtableRVA=%llx temporal=%llu/%llu",watchCount,int(readable),up,fs,(unsigned long long)(item.second-base),(unsigned long long)counts52[0].load(),(unsigned long long)counts52[1].load());
+ log(msg,0,item.first);
+ }
+ if(++watchCount>=60){done=true;status="Persistence observation complete";}
+ return;
+ }
+ if(!ui_enabled||!samples.exchange(0)){stable=0;return;}
+ if(++stable<15)return;
  if(!base){
    base=Address(GetModuleHandleW(nullptr));
    auto nt=base+get<unsigned>(base+60);
@@ -257,14 +269,14 @@ static void tick(effect_runtime *rt){
    if(get<unsigned>(nt+8)!=0x6aebfed2||end<=base+0xaed3ca0||!GetModuleHandleW(L"_nvngx.dll")){
      done=true;status="Build or NGX host mismatch";log(status);return;
    }
-   cursor=base;started=GetTickCount64();status="Looking for main view";log("67% stable - checking engine layout");
+   cursor=base;started=GetTickCount64();status="Looking for main view";log("67% early activation - checking engine layout");
  }
  if(GetTickCount64()-started>45000){done=true;status="Quality search timed out";log(status,0,changed);return;}
  for(auto item:pendingViews)if(change(item.first,item.second)){
-   ++changed;log("Quality requested - settings readback (1 = matched)",0x403,valid(item.first,item.second,0x403,2));
+   watched.push_back(item);++changed;log("Quality requested - settings readback (1 = matched)",0x403,valid(item.first,item.second,0x403,2));
    status="Quality requested - evaluation unverified";
  }
- pendingViews.clear();if(changed){done=true;return;}
+ pendingViews.clear();if(changed)return;
  static std::vector<Address> block(32768);
  for(int step=0;step<48;step++){
    MEMORY_BASIC_INFORMATION m{};
@@ -444,7 +456,7 @@ static void present55(effect_runtime *rt){
 }
 static void overlay(effect_runtime*rt){
     if(rt->get_device()->get_api()!=device_api::d3d12)return;
-    ImGui::TextUnformatted("FC27 Enhanced v0.55 experimental Quality");
+    ImGui::TextUnformatted("FC27 Enhanced v0.56 experimental Quality");
     ImGui::Text("Diagnostic mode %u",diag);
     if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
     if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
@@ -488,7 +500,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
         if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
         ini_path=folder+L"FC27-Enhanced.ini";
         log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
-        log("FC27 Enhanced v0.55 experimental Quality");
+        log("FC27 Enhanced v0.56 experimental Quality");
         read_ini();
         quality::armed.store(GetPrivateProfileIntW(L"DLSS",L"ExperimentalQuality",0,ini_path.c_str())==1);
         log("Experimental Quality armed",0,quality::armed.load());
