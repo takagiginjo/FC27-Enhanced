@@ -1,4 +1,4 @@
-name: FC27 Enhanced v0.58a
+name: FC27 Enhanced v0.57-restored
 on:
   push:
     branches: [experiment/v0.32-probes]
@@ -39,16 +39,16 @@ jobs:
           Copy-Item fc27-enhanced/deps/dxc/bin/x64/dxcompiler.dll,fc27-enhanced/deps/dxc/bin/x64/dxil.dll package/FC27-DXC/
           Get-ChildItem fc27-enhanced/deps/dxc -File | Where-Object { $_.Name -match 'LICENSE|NOTICE' } | Copy-Item -Destination package/FC27-DXC/
           @'
-          FC27 Enhanced v0.58a NGX observation.
+          FC27 Enhanced v0.57-restored NGX observation.
           Copy FC27-Enhanced.addon64 and FC27-DXC beside ReShade 6.8 full addon edition.
           Keep your INI. Under [DLSS] set ObserveNGX=1 and ExperimentalQuality=0.
           Compare separate sessions with DLSS Switch off and on.
           Hooks install after the NGX host appears during present; earlier calls may be missed.
           Set ObserveNGX=0 and restart if unstable.
           Send FC27-Enhanced.log and ReShade.log after play.
-          '@ | Set-Content package/INSTALL-v058a.txt
+          '@ | Set-Content package/INSTALL-v057-restored.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FC27-Enhanced-v058a
+          name: FC27-Enhanced-v057-restored
           path: package/
           if-no-files-found: error
