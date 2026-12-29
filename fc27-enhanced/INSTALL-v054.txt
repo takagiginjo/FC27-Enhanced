@@ -1,0 +1,24 @@
+FC27 Enhanced v0.54 - automatic startup activation + DLSS probe
+
+Install with the game closed. Back up or remove any earlier FC27-Enhanced.addon64
+and FC27-DXC directory, then copy the addon and the entire FC27-DXC directory
+next to the existing ReShade installation. Do not load multiple FC27 Enhanced
+addons. Requires ReShade 6.8 with the add-on API.
+
+Saved graphics settings now apply automatically after the native scene shader is
+matched, even when the ReShade GUI stays closed. The overlay remains available
+for live slider changes. Logs note when startup activation is waiting for the
+scene shader and when the replacement pipeline is applied.
+
+The temporal probe records the two known resolve dispatches, unique dispatch
+sizes, and periodic call-count samples. This is dispatch activity, not proof of
+motion vectors. The DLSS host probe only checks the loaded NGX exports and
+capability query; it does not create/evaluate DLSS or change TAA/DLSS settings.
+Leave the game's own resolution/upscaling setting in control for this build.
+
+Settings are auto-saved in FC27-Enhanced.ini. Logs are written to
+FC27-Enhanced.log. Shader source is embedded; no .fx files or manual compile
+steps are required. Unknown shader fingerprints remain untouched.
+
+Rollback: close FC27, remove FC27-Enhanced.addon64 and the FC27-DXC directory.
+Do not replace the game's or ReShade's own dxcompiler/dxil DLLs.

@@ -1,0 +1,76 @@
+name: FC27 Enhanced v0.58a (Full DXC Build)
+on:
+  push:
+    branches: ['experiment/v0.58a']
+    paths:
+      - 'fc27-enhanced/**'
+      - '.github/workflows/fc27-v058a.yml'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch ReShade SDK and DXC headers
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git fc27-enhanced/deps/reshade
+          git -C fc27-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+          git clone --depth 1 --branch release-1.10.2611 https://github.com/microsoft/DirectXShaderCompiler.git fc27-enhanced/deps/dxc
+
+      - name: Download DXC compiler runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
+          Invoke-WebRequest -Uri $url -OutFile dxc-release.zip
+          Expand-Archive -Path dxc-release.zip -DestinationPath dxc-release -Force
+          $dxc = Get-ChildItem dxc-release -Recurse -Filter dxc.exe | Where-Object { $_.FullName -match '[\\/]x64[\\/]dxc\.exe$' } | Select-Object -First 1
+          if (!$dxc) { throw 'DXC x64 executable not found in release archive' }
+          $runtime = Join-Path $dxc.Directory.FullName 'dxcompiler.dll'
+          $validator = Join-Path $dxc.Directory.FullName 'dxil.dll'
+          if (!(Test-Path $runtime) -or !(Test-Path $validator)) { throw 'DXC runtime DLLs missing beside dxc.exe' }
+          "DXC_EXE=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force -Path package/FC27-DXC | Out-Null
+          Copy-Item $runtime, $validator -Destination package/FC27-DXC/
+          Copy-Item $dxc.FullName -Destination package/FC27-DXC/
+          $license = Get-ChildItem dxc-release -Recurse -File | Where-Object { $_.Name -match '^LICENSE(\.txt)?$' } | Select-Object -First 1
+          if ($license) { Copy-Item $license.FullName package/FC27-DXC/LICENSE.txt }
+
+      - name: Configure add-on
+        run: cmake -S fc27-enhanced -B build-v058a -A x64
+
+      - name: Compile add-on
+        run: cmake --build build-v058a --config Release
+
+      - name: Compile all HLSL with DXC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path build-v058a/dxc-validation | Out-Null
+          & $env:DXC_EXE -nologo -E csSingleMip -T cs_6_0 -O3 -Ges -Fo build-v058a/dxc-validation/color-cs.dxil fc27-enhanced/color.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'Color compute shader DXC compilation failed' }
+          & $env:DXC_EXE -nologo -E Packed -T ps_6_0 -O3 -Ges -Fo build-v058a/dxc-validation/sharpen-packed.dxil fc27-enhanced/sharpen.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'Packed sharpening shader DXC compilation failed' }
+          & $env:DXC_EXE -nologo -E Rgb -T ps_6_0 -O3 -Ges -Fo build-v058a/dxc-validation/sharpen-rgb.dxil fc27-enhanced/sharpen.hlsl
+          if ($LASTEXITCODE -ne 0) { throw 'RGB sharpening shader DXC compilation failed' }
+          Get-ChildItem build-v058a/dxc-validation -File | Format-Table Name,Length
+
+      - name: Assemble complete runtime package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $addon = Get-ChildItem build-v058a/Release -Filter '*.addon64' | Select-Object -First 1
+          if (!$addon) { throw 'Compiled ReShade add-on not found' }
+          Copy-Item $addon.FullName package/
+          if (!(Test-Path package/FC27-DXC/dxcompiler.dll) -or !(Test-Path package/FC27-DXC/dxil.dll)) {
+            throw 'Packaged DXC runtime is incomplete'
+          }
+          Get-ChildItem package -Recurse -File | Format-Table FullName,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FC27-Enhanced-v0.58a-Full-DXC
+          path: package/**
+          if-no-files-found: error

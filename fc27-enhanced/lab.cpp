@@ -1,723 +1,613 @@
 #define NOMINMAX
 #include <windows.h>
+#include <MinHook.h>
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
-#include <cstdio>
-#include <mutex>
-#include <unordered_map>
-#include <string>
-#include <d3dcompiler.h>
-#include <cstring>
+#include <d3d12.h>
+#include <dxcapi.h>
+#include <wrl/client.h>
+#include <array>
 #include <vector>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <shared_mutex>
+#include <mutex>
+#include <atomic>
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+#include "shaders.hpp"
+
 using namespace reshade::api;
+using Microsoft::WRL::ComPtr;
 extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
-extern "C" __declspec(dllexport) const char *DESCRIPTION="Experimental scene-difference HUD protection and native settings";
-static std::mutex mx;
-static FILE* legion_log=nullptr;
-#include <atomic>
-#include <cctype>
-static std::atomic<bool> armed{false};
-static std::mutex traceLock;
-static std::unordered_map<uint64_t,uint64_t> hashes;
+extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.58a Sunshine probe";
+namespace {
+constexpr uint64_t color_hash=0xac319e858ba8b443ull;
+// Live-camera equivalent of color_hash: same two-pass 238x134/119x67 dispatch
+// shape, first seen dispatching the instant live play resumes after a replay.
+// Candidate found 2026-12-29 from a daylight-match capture; treat as an alias
+// of color_hash everywhere until/unless it proves to need separate handling.
+constexpr uint64_t color_hash_live=0xccb947cd009171ebull;
+static inline bool is_color(uint64_t h){return h==color_hash||h==color_hash_live;}
+constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
+constexpr uint64_t rgb_hash=0x64d8470e58c0a529ull;
+constexpr size_t limit_per_device=512;
+using Bytes=std::vector<unsigned char>;
+using Values=std::array<int,10>; // 100 units per slider value
+constexpr Values neutral={0,100,100,0,0,0,0};
+constexpr Values preset={0,100,100,22,25,25,0,0,0};
+constexpr const wchar_t *keys[]={L"Exposure",L"Saturation",L"Contrast",L"Vignette",L"Defocus",L"CA",L"Tonemap",L"Bloom",L"Mountain",L"Dehalo"};
+constexpr const wchar_t *defines[]={L"EXPOSURE_I",L"SATURATION_I",L"CONTRAST_I",L"VIGNETTE_I",L"DEFOCUS_I",L"CA_I",L"TONEMAP_I",L"BLOOM_I",L"MOUNTAIN_I",L"DEHALO_I"};
+constexpr int mins[]={-200,0,0,0,0,0,0,0,0,0};
+constexpr int maxs[]={200,200,200,100,250,250,100,100,100,100};
 
-// Native settings: opt-in, version- and reflection-gated, incremental scan.
-// No writes to the process image, no executable changes, no external process access.
-namespace fb {
-static constexpr uintptr_t modeEntry=0xec0f6c0, boolType=0xc137e20, floatType=0xc137e78;
-static constexpr uintptr_t objectTypeA=0xaed3ca0, objectTypeB=0xaed3c70;
-static constexpr uint32_t objectSize=0x2e8, modeOffset=0xcc;
-static constexpr uint32_t knownTimestamp=0x6aebfed2;
-struct Field { uintptr_t entry,type; uint32_t off; std::string name; };
-struct Sharp { uint32_t off; unsigned bytes; };
-struct Changed {uint32_t off, original, written; unsigned bytes;};
-struct Object { uintptr_t at,type; std::vector<Changed> changed; };
-static uintptr_t base=0, imageEnd=0, cursor=0, limit=0;
-static uint64_t scanned=0;
-static bool layoutOk=false, scanning=false;
-static uint32_t finalPost=~0u,sky=~0u,distortion=~0u;
-static std::vector<uint32_t> flags,floats;
-static std::vector<Sharp> sharpFields;
-static std::vector<Object> objects;
-static std::vector<unsigned char> bytes(1024*1024);
-static std::string status="Native settings not scanned";
-static bool read(uintptr_t at,void* dst,size_t n) {
- SIZE_T got=0;
- return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(at),dst,n,&got)&&got==n;
-}
-template<class T> static bool readAt(uintptr_t at,T& x){return read(at,&x,sizeof(x));}
-static bool imageSpan(uintptr_t p,size_t n){return p>=base&&p<imageEnd&&n<=imageEnd-p;}
-static std::string nameAt(uintptr_t p) {
- if(!imageSpan(p,1))return {};
- char s[96]{};const size_t n=imageEnd-p<sizeof(s)-1?imageEnd-p:sizeof(s)-1;
- if(!read(p,s,n))return {};
- size_t i=0;for(;i<n&&s[i];++i)if((unsigned char)s[i]<32||(unsigned char)s[i]>126)return {};
- return i>=2&&i<n?std::string(s,i):std::string{};
-}
-static bool fieldAt(uintptr_t p,Field& f,uint32_t maxOff) {
- struct Raw{uintptr_t name,hash;uint32_t off,pad;uintptr_t type;};
- static_assert(sizeof(Raw)==32,"reflection record");
- Raw x{};if(!imageSpan(p,sizeof(x))||!readAt(p,x)||!imageSpan(x.type,1)||x.off>=maxOff)return false;
- auto n=nameAt(x.name);if(n.empty())return false;f={p,x.type,x.off,n};return true;
-}
-static bool pe() {
- base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
- IMAGE_DOS_HEADER dos{};IMAGE_NT_HEADERS64 nt{};
- if(!base||!readAt(base,dos)||dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<=0||
- !readAt(base+dos.e_lfanew,nt)||nt.Signature!=IMAGE_NT_SIGNATURE||nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC)return false;
- imageEnd=base+nt.OptionalHeader.SizeOfImage;
- if(legion_log){fprintf(legion_log,"FB_IMAGE timestamp=%08x expected=%08x size=%x\n",nt.FileHeader.TimeDateStamp,knownTimestamp,nt.OptionalHeader.SizeOfImage);fflush(legion_log);}
- // The external switch's version and v0.11's reflection fingerprint must agree.
- return nt.FileHeader.TimeDateStamp==knownTimestamp&&imageSpan(base+modeEntry,32)&&imageSpan(base+objectTypeA,8)&&imageSpan(base+objectTypeB,8);
-}
-static std::vector<Field> group(uintptr_t entry,uint32_t maxOff) {
- uintptr_t head=entry;Field f{};
- if(!fieldAt(entry,f,maxOff))return {};
- for(unsigned i=0;i<511&&head>=base+32&&fieldAt(head-32,f,maxOff);++i)head-=32;
- std::vector<Field> out;
- for(unsigned i=0;i<512&&fieldAt(head+32*i,f,maxOff);++i)out.push_back(f);
- return out;
-}
-static void pushUnique(std::vector<uint32_t>& v,uint32_t x){for(auto a:v)if(a==x)return;v.push_back(x);}
-static bool resolve() {
- layoutOk=false;flags.clear();floats.clear();sharpFields.clear();finalPost=sky=distortion=~0u;
- if(!pe()){status="Build fingerprint mismatch: native writes locked";return false;}
- Field anchor{};
- if(!fieldAt(base+modeEntry,anchor,objectSize)||anchor.name!="TemporalUpsampleMode"||anchor.off!=modeOffset||anchor.type!=base+0xc21bcd8){status="DLSS field fingerprint mismatch: locked";return false;}
- auto fs=group(anchor.entry,objectSize);
- unsigned finalCount=0,skyCount=0,distortionCount=0,modeCount=0;
- for(const auto& f:fs){
-  if(f.type==base+boolType){
-   pushUnique(flags,f.off);
-   if(f.name=="FinalPostEnable"){finalPost=f.off;++finalCount;}
-   if(f.name=="SkyRenderEnable"){sky=f.off;++skyCount;}
-   if(f.name=="DistortionEnable"){distortion=f.off;++distortionCount;}
-  }
-  if(f.type==base+floatType&&f.off+4<=objectSize)pushUnique(floats,f.off);
-  if(f.name=="TemporalUpsampleMode"&&f.off==modeOffset)++modeCount;
-  // Only fields proven to belong to this exact live settings layout are eligible.
-  if((f.name=="TemporalAAPostSharpeningAmount"||f.name=="TemporalAAMotionSharpeningFactor"||f.name=="PostSharpeningAmount")&&f.type==base+floatType&&f.off+4<=objectSize)
-   sharpFields.push_back({f.off,4});
-  if(f.name=="TemporalAAHistorySharpeningEnable"&&f.type==base+boolType)sharpFields.push_back({f.off,1});
- }
- layoutOk=modeCount==1&&finalCount==1&&skyCount==1&&distortionCount==1&&flags.size()>=100&&floats.size()>=25&&fs.size()>=200&&fs.size()<=320;
- if(legion_log){
-  fprintf(legion_log,"FB_LAYOUT fields=%zu flags=%zu floats=%zu FinalPost=0x%x Sky=0x%x Distortion=0x%x validated=%u sharpFields=%zu\n",fs.size(),flags.size(),floats.size(),finalPost,sky,distortion,unsigned(layoutOk),sharpFields.size());
-  for(const auto& f:fs)fprintf(legion_log,"FB_FIELD %s off=%x type=%llx entry=%llx\n",f.name.c_str(),f.off,(unsigned long long)(f.type-base),(unsigned long long)(f.entry-base));
-  fflush(legion_log);
- }
- if(!layoutOk){status="Main-view reflection layout not validated: locked";return false;}
- return true;
-}
-static bool knownMode(uint32_t u){return u<=5||(u>=0x400&&u<=0x406)||(u>=0x800&&u<=0x806);}
-static bool valid(uintptr_t p,uintptr_t expected,uint32_t& up) {
- if(!layoutOk||!p||p%8)return false;
- unsigned char b[objectSize]{};
- if(!read(p,b,sizeof(b)))return false;
- uintptr_t type=0;memcpy(&type,b,8);if(type!=expected||(type!=base+objectTypeA&&type!=base+objectTypeB))return false;
- if(b[finalPost]!=1||b[sky]!=1||b[distortion]!=1)return false;
- memcpy(&up,b+modeOffset,4);if(!knownMode(up))return false;
- for(auto off:flags)if(b[off]>1)return false;
- for(auto off:floats){float f;memcpy(&f,b+off,4);if(!std::isfinite(f)||std::fabs(f)>1e9f)return false;}
- return true;
-}
-static bool writable(uintptr_t p,size_t n){
- MEMORY_BASIC_INFORMATION m{};if(!VirtualQuery(reinterpret_cast<void*>(p),&m,sizeof(m)))return false;
- uintptr_t end=(uintptr_t)m.BaseAddress+m.RegionSize;DWORD access=m.Protect&0xff;
- return m.Type==MEM_PRIVATE&&m.State==MEM_COMMIT&&!(m.Protect&PAGE_GUARD)&&(access==PAGE_READWRITE||access==PAGE_WRITECOPY)&&p<end&&n<=end-p;
-}
-static bool noExternal(){return FindWindowW(nullptr,L"FC 27 DLSS Switch")==nullptr;}
-static void start(){
- if(!resolve())return;
- // Keep originals for any previous live objects, but drop stale ones.
- for(auto i=objects.begin();i!=objects.end();){uint32_t u=0;if(!valid(i->at,i->type,u))i=objects.erase(i);else ++i;}
- SYSTEM_INFO si{};GetSystemInfo(&si);cursor=(uintptr_t)si.lpMinimumApplicationAddress;limit=(uintptr_t)si.lpMaximumApplicationAddress;
- scanned=0;scanning=true;status="Scanning live main-view settings incrementally";
-}
-static void tick() {
- if(!scanning)return;
- const ULONGLONG deadline=GetTickCount64()+2;
- unsigned chunks=0,regions=0;
- while(cursor<limit&&chunks<3&&regions<64&&GetTickCount64()<=deadline){
-  MEMORY_BASIC_INFORMATION m{};
-  if(!VirtualQuery(reinterpret_cast<void*>(cursor),&m,sizeof(m))){scanning=false;break;}
-  ++regions;
-  const uintptr_t end=(uintptr_t)m.BaseAddress+m.RegionSize;
-  if(end<=cursor){scanning=false;break;}
-  const DWORD protection=m.Protect&0xff;
-  if(m.State!=MEM_COMMIT||m.Type!=MEM_PRIVATE||(m.Protect&PAGE_GUARD)||(protection!=PAGE_READWRITE&&protection!=PAGE_WRITECOPY)){cursor=end;continue;}
-  size_t n=end-cursor;if(n>bytes.size())n=bytes.size();
-  if(read(cursor,bytes.data(),n)){
-   scanned+=n;
-   for(size_t j=0;j+8<=n;j+=8){
-    uintptr_t t;memcpy(&t,bytes.data()+j,8);
-    if(t!=base+objectTypeA&&t!=base+objectTypeB)continue;
-    uintptr_t p=cursor+j;uint32_t up=0;
-    if(!valid(p,t,up))continue;
-    bool duplicate=false;for(auto& o:objects)if(o.at==p){duplicate=true;break;}
-    if(duplicate)continue;
-    if(objects.size()>=64){scanning=false;break;}
-    objects.push_back({p,t,{}});
-    if(legion_log)fprintf(legion_log,"FB_LIVE object=%llx typeRVA=%llx mode=0x%x main-view validated\n",(unsigned long long)p,(unsigned long long)(t-base),up);
-   }
-  }
-  cursor+=n;++chunks;
-  if(!scanning)break;
- }
- if(cursor>=limit||!scanning){scanning=false;status=objects.empty()?"Scan finished: no validated objects":"Scan finished: choose native mode";if(legion_log){fprintf(legion_log,"FB_SCAN_DONE candidates=%zu bytes=%llu\n",objects.size(),(unsigned long long)scanned);fflush(legion_log);}}
-}
-static bool set(Object& o,uint32_t off,unsigned n,uint32_t desired) {
- if((n!=1&&n!=4)||off<8||off+n>objectSize)return false;
- uint32_t mode=0,old=0;
- if(!valid(o.at,o.type,mode)||!writable(o.at+off,n)||!read(o.at+off,&old,n))return false;
- if(old==desired)return false;
- // Never change flags or floats not validated by the discovered owner layout.
- auto changed=std::find_if(o.changed.begin(),o.changed.end(),[&](const Changed& c){return c.off==off;});
- if(changed!=o.changed.end()&&changed->written!=old)return false;
- if(changed==o.changed.end()&&o.changed.size()>=16)return false;
- uint32_t again=0;if(!read(o.at+off,&again,n)||again!=old)return false;
- SIZE_T done=0;
- if(!WriteProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(o.at+off),&desired,n,&done)||done!=n)return false;
- if(changed==o.changed.end())o.changed.push_back({off,old,desired,n});else changed->written=desired;
- if(legion_log)fprintf(legion_log,"FB_WRITE object=%llx field=0x%x bytes=%u old=%08x new=%08x\n",(unsigned long long)o.at,off,n,old,desired);
- return true;
-}
-static void mode(uint32_t u) {
- if(!layoutOk||!noExternal()){status="Native mode locked: close external DLSS Switch first";return;}
- if(u!=0x400&&u!=0x401&&u!=0x402&&u!=0x403&&u!=0x406)return;
- unsigned changed=0,live=0;
- for(auto& o:objects){uint32_t up=0;if(valid(o.at,o.type,up)){++live;if(set(o,modeOffset,4,u))++changed;}}
- status="Mode requested: "+std::to_string(changed)+" changed / "+std::to_string(live)+" validated. Verify output; rescan after view changes.";
- if(legion_log){fprintf(legion_log,"FB_MODE request=0x%x changed=%u validated=%u\n",u,changed,live);fflush(legion_log);}
-}
-static void sharpen() {
- if(!layoutOk||sharpFields.empty()||!noExternal()){status="Sharpening owner not validated; no writes";return;}
- unsigned count=0;for(auto& o:objects)for(const auto& s:sharpFields)if(set(o,s.off,s.bytes,0))++count;
- status="Requested native sharpening zero: "+std::to_string(count)+" fields changed (verify visually)";
- if(legion_log)fflush(legion_log);
-}
-static void restore(){
- if(!noExternal()){status="Close external switch before restoring native values";return;}
- unsigned restored=0,skipped=0;
- for(auto& o:objects){
-  for(auto i=o.changed.begin();i!=o.changed.end();){
-   uint32_t up=0,current=0;SIZE_T n=0;
-   if(valid(o.at,o.type,up)&&writable(o.at+i->off,i->bytes)&&read(o.at+i->off,&current,i->bytes)&&current==i->written&&WriteProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(o.at+i->off),&i->original,i->bytes,&n)&&n==i->bytes){
-    ++restored;i=o.changed.erase(i);
-   }else{++skipped;++i;}
-  }
- }
- status="Restored "+std::to_string(restored)+" values, skipped "+std::to_string(skipped)+" stale/changed values";
- if(legion_log){fprintf(legion_log,"FB_RESTORE restored=%u skipped=%u\n",restored,skipped);fflush(legion_log);}
-}
-// The v0.11 sharpening offsets exceed WorldRenderSettings size. Dump the
-// containing record group and static owner references, never treat them as heap addresses.
-static uintptr_t sharpHead=0,sharpTail=0,ownerCursor=0;static bool ownerScanning=false;static unsigned ownerHits=0;
-static void startOwners(){
- if(!pe()){status="Sharpening fingerprint mismatch";return;}
- Field f{};if(!fieldAt(base+0xec15980,f,0x10000)||f.name!="TemporalAAPostSharpeningAmount"||f.off!=0x51c){status="Sharpening field fingerprint mismatch";return;}
- auto g=group(f.entry,0x10000);
- if(g.empty()){status="No sharpening field group";return;}
- sharpHead=g.front().entry;sharpTail=g.back().entry+32;
- if(legion_log){fprintf(legion_log,"SHARP_OWNER_GROUP head=%llx tail=%llx records=%zu\n",(unsigned long long)(sharpHead-base),(unsigned long long)(sharpTail-base),g.size());for(const auto& x:g)fprintf(legion_log,"SHARP_GROUP_FIELD %s off=%x typeRVA=%llx rec=%llx\n",x.name.c_str(),x.off,(unsigned long long)(x.type-base),(unsigned long long)(x.entry-base));fflush(legion_log);}
- ownerCursor=base;ownerHits=0;ownerScanning=true;status="Resolving native sharpening owner (read-only)";
-}
-static void ownerTick(){
- if(!ownerScanning)return;
- unsigned chunks=0,regions=0;const auto deadline=GetTickCount64()+2;
- while(ownerCursor<imageEnd&&chunks<2&&regions<64&&GetTickCount64()<=deadline){
-  MEMORY_BASIC_INFORMATION m{};if(!VirtualQuery((void*)ownerCursor,&m,sizeof(m))){ownerScanning=false;break;}
-  ++regions;uintptr_t end=(uintptr_t)m.BaseAddress+m.RegionSize;if(end>imageEnd)end=imageEnd;if(end<=ownerCursor){ownerScanning=false;break;}
-  DWORD p=m.Protect&0xff;
-  if(m.State!=MEM_COMMIT||(m.Protect&PAGE_GUARD)||(p!=PAGE_READWRITE&&p!=PAGE_READONLY&&p!=PAGE_WRITECOPY)){ownerCursor=end;continue;}
-  size_t n=end-ownerCursor;if(n>bytes.size())n=bytes.size();
-  if(read(ownerCursor,bytes.data(),n))for(size_t j=0;j+8<=n;j+=8){
-   uintptr_t ptr=0;memcpy(&ptr,bytes.data()+j,8);if(ptr!=sharpHead&&ptr!=sharpTail&&ptr!=base+0xec15980)continue;
-   auto at=ownerCursor+j;if(at>=sharpHead&&at<sharpTail)continue;
-   if(++ownerHits>64){ownerScanning=false;break;}
-   if(legion_log){
-    fprintf(legion_log,"SHARP_OWNER_REF rva=%llx points=%llx\n",(unsigned long long)(at-base),(unsigned long long)(ptr-base));
-    for(int k=-6;k<=6;++k){uintptr_t v=0;auto q=at+intptr_t(k)*8;if(imageSpan(q,8)&&readAt(q,v)){auto s=nameAt(v);fprintf(legion_log," SHARP_OWNER_NEAR %+d raw=%llx imageRVA=%llx name=%s\n",k,(unsigned long long)v,(unsigned long long)(imageSpan(v,1)?v-base:0),s.c_str());}}
-   }
-  }
-  ownerCursor+=n;++chunks;
-  if(!ownerScanning)break;
- }
- if(ownerCursor>=imageEnd||!ownerScanning){ownerScanning=false;status="Sharpening owner trace ready; live object not assumed";if(legion_log){fprintf(legion_log,"SHARP_OWNER_DONE refs=%u\n",ownerHits);fflush(legion_log);}}
-}
-} // namespace fb
-
-// HUD capture: no game PSO replacement, root signature changes, or descriptor tracking.
-// Only snapshot a known swapchain target after a fullscreen draw, outside render passes.
-// At presentation, compare the snapshot with final pixels and preserve changed pixels.
-namespace hud {
-struct Slot {
- effect_runtime* owner=nullptr; device* dev=nullptr; command_queue* queue=nullptr;
- resource source={0}, snapshot={0}; resource_view srv={0};
- format fmt=format::unknown; uint32_t width=0,height=0;
- command_list* recordedOn=nullptr; unsigned recorded=~0u,submitted=~0u;
-};
-struct List {uint64_t ps=0;resource_view rt={0};bool inside=false;};
-static std::atomic<bool> active{false};
+static std::wstring folder, ini_path;
+static FILE *log_file=nullptr;
+static std::mutex log_mutex;
+static std::shared_mutex state_mutex;
+static std::mutex compiler_mutex;
 static thread_local bool internal=false;
-static std::mutex lock;
-static std::unordered_map<uint64_t,Slot> slots;
-static std::unordered_map<command_list*,List> lists;
-static std::unordered_map<command_list*,command_queue*> knownQueues;
-static std::vector<uint64_t> candidates;
-static unsigned epoch=0,recordedCount=0,submittedCount=0,renderPassReject=0;
-static uint64_t selection=0,lastHash=0;
-static void release(Slot& s){if(!s.dev)return;if(s.srv.handle)s.dev->destroy_resource_view(s.srv);if(s.snapshot.handle)s.dev->destroy_resource(s.snapshot);s=Slot{};}
-static bool supported(format f){return f==format::r10g10b10a2_unorm||f==format::r8g8b8a8_unorm||f==format::b8g8r8a8_unorm||f==format::r16g16b16a16_float||f==format::r11g11b10_float;}
-static void prepare(effect_runtime* r,resource back,unsigned frame){
- if(!active.load()||!back.handle)return;
- auto*d=r->get_device();auto desc=d->get_resource_desc(back);
- if(desc.type!=resource_type::texture_2d||desc.texture.samples!=1||desc.texture.levels!=1||desc.texture.depth_or_layers!=1)return;
- auto fmt=format_to_default_typed(desc.texture.format);if(!supported(fmt))return;
- std::lock_guard<std::mutex> g(lock);epoch=frame;
- auto it=slots.find(back.handle);if(it!=slots.end()){
-  // Do not reuse a resource handle after a resize or owner/format change.
-  auto& s=it->second;if(s.dev==d&&s.owner==r&&s.width==desc.texture.width&&s.height==desc.texture.height&&s.fmt==fmt)return;
-  // Wait outside active callbacks on destroy_runtime; fail closed until that happens.
-  return;
+struct Internal {
+    bool previous=internal;
+    Internal(){internal=true;}
+    ~Internal(){internal=previous;}
+};
+static void log(const char *msg, uint64_t hash=0, uint64_t handle=0){
+    std::lock_guard<std::mutex> lk(log_mutex);
+    if(log_file){std::fprintf(log_file,"[%llu ms T%lu] ",(unsigned long long)GetTickCount64(),GetCurrentThreadId());std::fprintf(log_file,"%s hash=%016llx handle=%016llx\n",msg,
+        static_cast<unsigned long long>(hash),static_cast<unsigned long long>(handle));std::fflush(log_file);}
+}
+static uint64_t fingerprint(const void *p,size_t n){
+    uint64_t h=14695981039346656037ull;auto b=static_cast<const unsigned char*>(p);
+    while(n--){h^=*b++;h*=1099511628211ull;}return h;
+}
+static HMODULE compiler_module=nullptr, validator_module=nullptr;
+static ComPtr<IDxcCompiler3> compiler;
+static std::string shader_error;
+static bool load_compiler(){
+    if(compiler)return true;
+    // Load the packaged compiler by absolute path, never from current working directory.
+    const auto dir=folder+L"FC27-DXC\\";
+    if(!validator_module)validator_module=LoadLibraryExW((dir+L"dxil.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if(!compiler_module)compiler_module=LoadLibraryExW((dir+L"dxcompiler.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if(!compiler_module){shader_error="Missing FC27-DXC/dxcompiler.dll";return false;}
+    auto create=reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(compiler_module,"DxcCreateInstance"));
+    if(!create||FAILED(create(CLSID_DxcCompiler,IID_PPV_ARGS(compiler.ReleaseAndGetAddressOf())))){
+        shader_error="DXC initialization failed";return false;
+    }
+    return true;
+}
+static const std::string compensated=[](){
+std::string h=color_source;
+auto pos=h.find("float3 visual=rgb;");
+if(pos!=std::string::npos)h.insert(pos+18,R"FX(
+#if DEHALO_I > 0
+float2 dx=float2(b.x,0),dy=float2(0,b.y);
+float3 avg4=(t0.SampleLevel(s0,uv+dx,mip).rgb+t0.SampleLevel(s0,uv-dx,mip).rgb+t0.SampleLevel(s0,uv+dy,mip).rgb+t0.SampleLevel(s0,uv-dy,mip).rgb)*0.25;
+visual+=clamp(avg4-rgb,-0.08,0.08)*(DEHALO_I*0.006);
+#endif
+)FX");return h;}();
+static Bytes compile(const char *source,const wchar_t* entry,const wchar_t* profile,const Values* values=nullptr){
+    std::lock_guard<std::mutex> lock(compiler_mutex);
+    shader_error.clear();
+    if(!load_compiler()){log(shader_error.c_str());return {};}
+    std::vector<std::wstring> args={L"-E",entry,L"-T",profile,L"-O3",L"-Ges"};
+    if(values)for(size_t i=0;i<values->size();++i){args.emplace_back(L"-D");args.push_back(std::wstring(defines[i])+L"="+std::to_wstring((*values)[i]));}
+    std::vector<LPCWSTR> argv;for(auto &a:args)argv.push_back(a.c_str());
+    DxcBuffer buffer={source,std::strlen(source),DXC_CP_UTF8};
+    ComPtr<IDxcResult> result; HRESULT hr=compiler->Compile(&buffer,argv.data(),static_cast<UINT32>(argv.size()),nullptr,IID_PPV_ARGS(result.GetAddressOf()));
+    HRESULT status=E_FAIL;
+    if(SUCCEEDED(hr)&&result)result->GetStatus(&status);
+    if(FAILED(status)){
+        ComPtr<IDxcBlobUtf8> err;
+        if(result)result->GetOutput(DXC_OUT_ERRORS,IID_PPV_ARGS(err.GetAddressOf()),nullptr);
+        shader_error=err&&err->GetStringLength()?err->GetStringPointer():"DXC compilation failed";
+        log(shader_error.c_str());return {};
+    }
+    ComPtr<IDxcBlob> obj;
+    if(FAILED(result->GetOutput(DXC_OUT_OBJECT,IID_PPV_ARGS(obj.GetAddressOf()),nullptr))||!obj||obj->GetBufferSize()<32){
+        shader_error="DXC object missing";log(shader_error.c_str());return {};
+    }
+    const auto *p=static_cast<const unsigned char*>(obj->GetBufferPointer());
+    if(std::memcmp(p,"DXBC",4)!=0){shader_error="Invalid shader container";log(shader_error.c_str());return {};}
+    return Bytes(p,p+obj->GetBufferSize());
+}
+struct Match {
+    device *dev=nullptr;
+    uint64_t hash=0;
+    pipeline_layout layout={};
+    ComPtr<ID3D12RootSignature> root;
+    pipeline alt={};
+};
+struct DeviceData {std::vector<pipeline> owned;};
+static std::unordered_map<uint64_t,Match> matches;
+static std::unordered_map<device*,DeviceData> devices;
+static Bytes active_color, packed_shader, rgb_shader;
+static Values applied=neutral;
+static bool sharpen_compiled=false;
+static std::atomic<bool> enabled{true},remove_sharp{false};
+static std::atomic<uint64_t> color_hits{0},packed_hits{0},rgb_hits{0};
+static std::atomic<uint64_t> color_seen{0},packed_seen{0},rgb_seen{0};
+static std::atomic<unsigned> failures{0};
+static Values ui_values=neutral;
+static bool ui_enabled=true,ui_sharp=false;
+static std::string ui_status="Neutral (stock scene shader)";
+static bool pending=false;
+static ULONGLONG last_change=0;
+
+static void read_ini(){
+    for(size_t i=0;i<ui_values.size();++i)
+        ui_values[i]=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Graphics",keys[i],preset[i],ini_path.c_str())),mins[i],maxs[i]);
+    ui_enabled=GetPrivateProfileIntW(L"Graphics",L"Enabled",1,ini_path.c_str())!=0;
+    ui_sharp=GetPrivateProfileIntW(L"Graphics",L"RemoveSharpening",0,ini_path.c_str())!=0;
+    enabled.store(ui_enabled);remove_sharp.store(ui_sharp);
+    pending=ui_values!=neutral;last_change=GetTickCount64();
+}
+static void save_ini(){
+    for(size_t i=0;i<ui_values.size();++i)
+        WritePrivateProfileStringW(L"Graphics",keys[i],std::to_wstring((pending?ui_values:applied)[i]).c_str(),ini_path.c_str());
+    WritePrivateProfileStringW(L"Graphics",L"Enabled",ui_enabled?L"1":L"0",ini_path.c_str());
+    WritePrivateProfileStringW(L"Graphics",L"RemoveSharpening",ui_sharp?L"1":L"0",ini_path.c_str());
+}
+static bool retain(device *d,pipeline p){
+    auto &list=devices[d].owned;
+    if(list.size()>=limit_per_device)return false;
+    list.push_back(p);return true;
+}
+// state_mutex is held; D3D12 PSO references are retained until device destruction,
+// since previously recorded or submitted command lists can still refer to them.
+static pipeline make_color(Match &m,const Bytes &code){
+    if(code.empty()||!m.layout.handle||devices[m.dev].owned.size()>=limit_per_device)return {};
+    shader_desc shader={};shader.code=code.data();shader.code_size=code.size();
+    pipeline_subobject sub={pipeline_subobject_type::compute_shader,1,&shader};
+    pipeline p={};Internal guard;
+    if(!m.dev->create_pipeline(m.layout,1,&sub,&p)||!p.handle){
+        ++failures;log("Color PSO creation failed; stock retained",m.hash);return {};
+    }
+    retain(m.dev,p);log("Color PSO created",m.hash,p.handle);return p;
+}
+static unsigned diag=0;
+static void init_device(device *d){
+    if(d->get_api()!=device_api::d3d12)return;
+    std::unique_lock<std::shared_mutex> lk(state_mutex);
+    devices.try_emplace(d);
+    if(diag==3&&remove_sharp.load()&&!sharpen_compiled){
+sharpen_compiled=true;
+packed_shader=compile(sharpen_source,L"Packed",L"ps_6_0");
+rgb_shader=compile(sharpen_source,L"Rgb",L"ps_6_0");}
+}
+static bool suppress(device*d,pipeline_layout layout,uint32_t n,const pipeline_subobject* subs){
+if(!subs||!remove_sharp.load()||d->get_api()!=device_api::d3d12)return false;
+for(uint32_t i=0;i<n;i++){
+auto &sub=subs[i];if(sub.type!=pipeline_subobject_type::pixel_shader||sub.count!=1||!sub.data)continue;
+auto sh=static_cast<shader_desc*>(sub.data);if(!sh->code)continue;
+auto h=fingerprint(sh->code,sh->code_size);if(h!=packed_hash&&h!=rgb_hash)continue;
+auto &code=h==packed_hash?packed_shader:rgb_shader;if(code.empty())continue;
+sh->code=code.data();sh->code_size=code.size();log("Sharpen replacement requested",h,layout.handle);
+if(h==packed_hash)++packed_hits;else ++rgb_hits;return true;}
+return false;}
+static std::atomic<uint64_t> temporal[2]{},counts52[2]{},dims52[2]{};
+static std::mutex dispatch_shape_mutex;
+static std::unordered_set<uint64_t> dispatch_shapes;
+static std::atomic<bool> waiting_for_scene_logged{false};
+static thread_local command_list* last52=nullptr;
+static thread_local int selected52=-1;
+// FC27 0x6AEBFED2 only. Resolve the view flags from the engine's field table.
+namespace quality {
+using Address=uintptr_t;
+static Address base=0,end=0,cursor=0;
+static unsigned flags[3]{};
+static std::atomic<unsigned> samples{0};
+static std::atomic<bool> armed{false};
+static const char *status="Waiting for 67% at 1080p";
+static bool read(Address a,void *dst,size_t n){
+ SIZE_T got=0;
+ return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(a),dst,n,&got)&&got==n;
+}
+template<class T> static T get(Address a){T v{};read(a,&v,sizeof(v));return v;}
+static bool named(Address entry,const char *key){
+ auto s=get<Address>(entry);
+ char buf[64]{};
+ return s>=base&&s+64<=end&&read(s,buf,strlen(key)+1)&&!strcmp(buf,key);
+}
+static bool resolve(Address entry){
+ if(!named(entry,"TemporalUpsampleMode"))return false;
+ const char *names[]={"FinalPostEnable","SkyRenderEnable","DistortionEnable","FrameSynthesisMode","NvidiaFrameGenerationMode"};
+ unsigned offsets[5]{};
+ for(int dir:{-1,1})for(int j=1;j<300;j++){
+   Address f=entry+dir*j*32;
+   auto name=get<Address>(f),type=get<Address>(f+24);
+   unsigned off=get<unsigned>(f+16);
+   if(name<base||name>=end||type<base||type>=end||off>=744)break;
+   for(int k=0;k<5;k++)if(named(f,names[k]))offsets[k]=off;
  }
- if(slots.size()>=8)return;
- Slot s{};s.owner=r;s.dev=d;s.queue=r->get_command_queue();s.source=back;s.fmt=fmt;s.width=desc.texture.width;s.height=desc.texture.height;
- resource_desc copy(s.width,s.height,1,1,desc.texture.format,1,memory_heap::default_,resource_usage::copy_dest|resource_usage::shader_resource);
- if(!d->create_resource(copy,nullptr,resource_usage::shader_resource,&s.snapshot)||!d->create_resource_view(s.snapshot,resource_usage::shader_resource,resource_view_desc(fmt),&s.srv)){release(s);return;}
- slots.emplace(back.handle,s);
- if(legion_log){fprintf(legion_log,"HUD_SLOT back=%llx %ux%u fmt=%u\n",(unsigned long long)back.handle,s.width,s.height,unsigned(fmt));fflush(legion_log);}
-}
-static void bind(command_list*c,uint64_t hash){
- if(!active.load()||internal)return;
- std::lock_guard<std::mutex>g(lock);if(lists.size()>1024&&!lists.count(c))return;lists[c].ps=hash;
-}
-static void target(command_list*c,uint32_t n,const resource_view*v,resource_view depth){
- if(!active.load()||internal)return;
- std::lock_guard<std::mutex>g(lock);if(lists.size()>1024&&!lists.count(c))return;lists[c].rt=n==1&&v&&!depth.handle?v[0]:resource_view{0};
-}
-static bool begin(command_list*c,uint32_t,const render_pass_render_target_desc*,const render_pass_depth_stencil_desc*,render_pass_flags){
- if(!active.load()||internal)return false;
- std::lock_guard<std::mutex>g(lock);lists[c].inside=true;return false;
-}
-static bool end(command_list*c){
- if(internal||!active.load())return false;std::lock_guard<std::mutex>g(lock);lists[c].inside=false;return false;
-}
-static void reset(command_list*c){
- if(!active.load())return;
- std::lock_guard<std::mutex>g(lock);lists.erase(c);
- for(auto&kv:slots)if(kv.second.recordedOn==c&&kv.second.submitted!=kv.second.recorded){kv.second.recorded=~0u;kv.second.recordedOn=nullptr;}
-}
-static void forget(command_list*c){
- std::lock_guard<std::mutex>g(lock);lists.erase(c);knownQueues.erase(c);
- for(auto& kv:slots)if(kv.second.recordedOn==c&&kv.second.submitted!=kv.second.recorded){kv.second.recorded=~0u;kv.second.recordedOn=nullptr;}
-}
-static void execute(command_queue*q,command_list*c){
- if(!active.load()||internal)return;
- std::lock_guard<std::mutex>g(lock);
- auto old=knownQueues.find(c);if(old==knownQueues.end()){if(knownQueues.size()<1024)knownQueues.emplace(c,q);}else if(old->second!=q)old->second=nullptr;
- for(auto& kv:slots){auto& s=kv.second;
-  if(s.recordedOn==c&&s.recorded==epoch&&s.queue==q&&s.submitted!=epoch){s.submitted=epoch;++submittedCount;}
- }
-}
-static bool draw(command_list*c,uint32_t n,uint32_t instances,uint32_t first,uint32_t fi,bool indexed,int32_t baseVertex){
- if(internal||!active.load()||instances!=1||(indexed?n!=6:(n!=3&&n!=4&&n!=6)))return false;
- std::lock_guard<std::mutex> g(lock);
- auto it=lists.find(c);if(it==lists.end())return false;auto& l=it->second;
- if(!l.ps||!l.rt.handle)return false;
- auto* d=c->get_device();if(d->get_api()!=device_api::d3d12)return false;
- auto back=d->get_resource_from_view(l.rt);auto i=slots.find(back.handle);if(i==slots.end())return false;
- auto& s=i->second;if(s.dev!=d||!s.srv.handle)return false;
- auto q=knownQueues.find(c);if(q==knownQueues.end()||q->second!=s.queue)return false;
- if(l.inside){++renderPassReject;return false;}
- bool seen=false;for(auto h:candidates)if(h==l.ps)seen=true;
- if(!seen&&candidates.size()<24){candidates.push_back(l.ps);if(legion_log){fprintf(legion_log,"HUD_FULLSCREEN_CANDIDATE hash=%016llx back=%llx n=%u indexed=%u\n",(unsigned long long)l.ps,(unsigned long long)back.handle,n,unsigned(indexed));fflush(legion_log);}}
- if(selection&&l.ps!=selection)return false;
- if(s.recorded==epoch)return false;
- // The original draw executes once. Only transfer states are touched and restored.
- // No bindings/root signatures or descriptor heaps are replaced on game command lists.
- internal=true;
- if(indexed)c->draw_indexed(n,instances,first,baseVertex,fi);else c->draw(n,instances,first,fi);
- resource rr[]={back,s.snapshot};
- resource_usage orig[]={resource_usage::render_target,resource_usage::shader_resource};
- resource_usage transfer[]={resource_usage::copy_source,resource_usage::copy_dest};
- c->barrier(2,rr,orig,transfer);c->copy_resource(back,s.snapshot);c->barrier(2,rr,transfer,orig);
- internal=false;
- s.recorded=epoch;s.recordedOn=c;s.submitted=~0u;lastHash=l.ps;++recordedCount;
- if(recordedCount<=5&&legion_log){fprintf(legion_log,"HUD_CAPTURE frame=%u back=%llx hash=%016llx\n",epoch,(unsigned long long)back.handle,(unsigned long long)l.ps);fflush(legion_log);}
+ if(offsets[3]!=448||offsets[4]!=368)return false;
+ for(int k=0;k<3;k++){if(offsets[k]<8)return false;flags[k]=offsets[k];}
  return true;
 }
-static resource_view get(resource back,format fmt,unsigned frame,command_queue*q){
- std::lock_guard<std::mutex>g(lock);auto i=slots.find(back.handle);
- if(i==slots.end())return {0};auto& s=i->second;
- if(s.recorded!=frame||s.submitted!=frame||s.queue!=q||s.fmt!=fmt)return {0};
- return s.srv;
+static bool known(Address v){return v==base+0x96fbcf0||v==base+0xaed3ca0||v==base+0xaed3c70;}
+static bool valid(Address a,Address v,unsigned up,unsigned fs){
+ unsigned char data[744];
+ if(!read(a,data,sizeof(data)))return false;
+ auto word=[&](int n){unsigned x;memcpy(&x,data+n,4);return x;};
+ return !memcmp(data,&v,8)&&known(v)&&word(204)==up&&word(448)==fs&&word(368)==0
+   &&data[flags[0]]==1&&data[flags[1]]==1&&data[flags[2]]==1;
 }
-static void next(unsigned frame){std::lock_guard<std::mutex>g(lock);epoch=frame;}
-static void destroy(effect_runtime*r){
- std::lock_guard<std::mutex>g(lock);for(auto it=slots.begin();it!=slots.end();){if(it->second.owner==r){release(it->second);it=slots.erase(it);}else ++it;}lists.clear();knownQueues.clear();
+static bool change(Address a,Address v){
+ __try{
+   auto up=reinterpret_cast<volatile LONG*>(a+204);
+   auto fs=reinterpret_cast<volatile LONG*>(a+448);
+   if(!valid(a,v,0x804,0)||InterlockedCompareExchange(up,0x403,0x804)!=0x804)return false;
+   if(valid(a,v,0x403,0)&&InterlockedCompareExchange(fs,2,0)==0)return true;
+   if(get<Address>(a)==v&&*fs==0)InterlockedCompareExchange(up,0x804,0x403);
+ } __except(EXCEPTION_EXECUTE_HANDLER){}
+ return false;
 }
-static void ui(){
- std::lock_guard<std::mutex>g(lock);
- ImGui::Text("Scene snapshots %u | submitted %u | in-render-pass skips %u",recordedCount,submittedCount,renderPassReject);
- ImGui::Text("Last captured pixel shader: %016llx",(unsigned long long)lastHash);
- const char* label=selection?"Selected exact fullscreen shader":"Auto: first fullscreen backbuffer draw";
- if(ImGui::BeginCombo("Scene capture shader",label)){
-  if(ImGui::Selectable("Auto: first fullscreen backbuffer draw",selection==0))selection=0;
-  if(ImGui::Selectable("Original scene candidate 05e9b91a3a3efb7a",selection==0x05e9b91a3a3efb7aULL))selection=0x05e9b91a3a3efb7aULL;
-  for(auto h:candidates){if(h==0x05e9b91a3a3efb7aULL)continue;char label[32];snprintf(label,sizeof(label),"%016llx",(unsigned long long)h);if(ImGui::Selectable(label,selection==h))selection=h;}
-  ImGui::EndCombo();
+static void tick(effect_runtime *rt){
+ static bool done=false,layout=false;
+ static unsigned stable=0,changed=0;
+ static ULONGLONG started=0;
+ static std::vector<std::pair<Address,Address>> pendingViews, watched;
+ static ULONGLONG nextWatch=0;
+ static unsigned watchCount=0;
+ if(done||!armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
+ if(changed){
+ auto now=GetTickCount64();if(now<nextWatch)return;nextWatch=now+1000;
+ for(auto item:watched){
+ unsigned up=0,fs=0;bool alive=get<Address>(item.first)==item.second;
+ bool readable=alive&&read(item.first+204,&up,4)&&read(item.first+448,&fs,4);
+ char msg[200];std::snprintf(msg,sizeof(msg),"Quality persistence sample=%u readable=%d up=%x fs=%u vtableRVA=%llx temporal=%llu/%llu",watchCount,int(readable),up,fs,(unsigned long long)(item.second-base),(unsigned long long)counts52[0].load(),(unsigned long long)counts52[1].load());
+ log(msg,0,item.first);
+ }
+ if(++watchCount>=60){done=true;status="Persistence observation complete";}
+ return;
+ }
+ if(!ui_enabled||!samples.exchange(0)){stable=0;return;}
+ if(++stable<15)return;
+ if(!base){
+   base=Address(GetModuleHandleW(nullptr));
+   auto nt=base+get<unsigned>(base+60);
+   end=base+get<unsigned>(nt+80);
+   if(get<unsigned>(nt+8)!=0x6aebfed2||end<=base+0xaed3ca0||!GetModuleHandleW(L"_nvngx.dll")){
+     done=true;status="Build or NGX host mismatch";log(status);return;
+   }
+   cursor=base;started=GetTickCount64();status="Looking for main view";log("67% early activation - checking engine layout");
+ }
+ if(GetTickCount64()-started>45000){done=true;status="Quality search timed out";log(status,0,changed);return;}
+ for(auto item:pendingViews)if(change(item.first,item.second)){
+   watched.push_back(item);++changed;log("Quality requested - settings readback (1 = matched)",0x403,valid(item.first,item.second,0x403,2));
+   status="Quality requested - evaluation unverified";
+ }
+ pendingViews.clear();if(changed)return;
+ static std::vector<Address> block(32768);
+ for(int step=0;step<48;step++){
+   MEMORY_BASIC_INFORMATION m{};
+   if((!layout&&cursor>=end)||!VirtualQuery((void*)cursor,&m,sizeof(m))){
+     done=true;if(!changed)status=layout?"No eligible main view":"Field layout unavailable";
+     log(status,0,changed);return;
+   }
+   Address limit=Address(m.BaseAddress)+m.RegionSize;
+   if(limit<=cursor){done=true;return;}
+   if(m.State!=MEM_COMMIT||(m.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+      (layout?(m.Type!=MEM_PRIVATE||m.Protect!=PAGE_READWRITE):m.Type!=MEM_IMAGE)){cursor=limit;continue;}
+   size_t bytes=std::min<size_t>(limit-cursor,block.size()*8);
+   Address start=cursor;cursor+=bytes;
+   if(!read(start,block.data(),bytes))continue;
+   for(size_t i=0;i<bytes/8;i++){
+     auto a=start+i*8,v=block[i];
+     if(!layout){
+       if(unsigned(v)==204&&resolve(a-16)){layout=true;cursor=65536;log("Main view layout matched");return;}
+     }else if(!(a%16)&&known(v)&&valid(a,v,0x804,0)&&pendingViews.size()<32)
+       pendingViews.emplace_back(a,v);
+   }
+   if(!pendingViews.empty()||step>=7)return;
  }
 }
-} // namespace hud
+}
 
-static std::atomic<unsigned> matched{0},velocitySeen{0};
-static void remember(device*,pipeline_layout,uint32_t n,const pipeline_subobject* sub,pipeline pipe){
- for(uint32_t i=0;i<n;i++)if((sub[i].type==pipeline_subobject_type::pixel_shader||sub[i].type==pipeline_subobject_type::compute_shader)&&sub[i].data&&sub[i].count){
- auto &d=*static_cast<const shader_desc*>(sub[i].data);if(!d.code||!d.code_size)return;
- uint64_t h=14695981039346656037ull;for(size_t j=0;j<d.code_size;j++)h=(h^static_cast<const unsigned char*>(d.code)[j])*1099511628211ull;
- std::lock_guard<std::mutex> g(traceLock);if(h==0x599e8946c5916607ULL)++velocitySeen;if(h==0x05e9b91a3a3efb7aULL&&++matched==1&&legion_log){fprintf(legion_log,"SCENE original pipeline initialized; no replacement\n");fflush(legion_log);}hashes[pipe.handle]=h;return;}}
-static void forgetPipe(device*,pipeline p){std::lock_guard<std::mutex> g(traceLock);hashes.erase(p.handle);}
-static int pending=0;static unsigned dispatches=0;
-struct Hit{uint64_t list,ps;uint32_t count,instances;};
-static Hit hits[512];static unsigned totalHits;
-static std::unordered_map<uint64_t,uint64_t> currentPS;
-static void bindPS(command_list*c,pipeline_stage stages,pipeline p){
- if(hud::internal||(!armed.load()&&!hud::active.load())||!(unsigned(stages)&(unsigned(pipeline_stage::pixel_shader)|unsigned(pipeline_stage::compute_shader))))return;
- uint64_t hash=0;{
- std::lock_guard<std::mutex> g(traceLock);auto it=hashes.find(p.handle);hash=it==hashes.end()?0:it->second;
- if(armed.load())currentPS[uint64_t(c)]=hash;}
- if(unsigned(stages)&unsigned(pipeline_stage::pixel_shader))hud::bind(c,hash);
+static std::mutex sun_mutex;
+static std::atomic<bool> sun_enabled{false};
+static std::unordered_map<uint64_t,uint64_t> sun_hashes;
+struct SunBinding {uint64_t hash=0;bool replaced=false;};
+static thread_local command_list* sun_cmd=nullptr;
+static thread_local SunBinding sun_binding;
+static std::atomic<uint64_t> sun_color{0},sun_replaced{0};
+static void sun_dispatch(command_list*c,uint32_t x,uint32_t y,uint32_t z){
+ if(!sun_enabled.load(std::memory_order_relaxed)||internal||sun_cmd!=c||!sun_binding.hash)return;
+ if(is_color(sun_binding.hash)){++sun_color;if(sun_binding.replaced)++sun_replaced;}
+ if(z!=1||x<100||y<60)return;
+ static thread_local std::unordered_set<uint64_t> seen;
+ uint64_t key=sun_binding.hash^(uint64_t(x)<<32)^uint64_t(y)^(sun_binding.replaced?1ULL<<63:0);
+ if(seen.size()<2048&&seen.insert(key).second){
+ char b[160];std::snprintf(b,sizeof(b),"Sunshine dispatch %u x %u x %u replaced=%d",x,y,z,int(sun_binding.replaced));log(b,sun_binding.hash);}
 }
-static std::unordered_map<uint64_t,uint64_t> targets;
-static void traceRT(command_list*c,uint32_t n,const resource_view*v,resource_view ds){
- if(hud::internal)return;
- hud::target(c,n,v,ds);
- if(!armed.load())return;
- std::lock_guard<std::mutex> g(traceLock);
- if(armed.load())targets[uint64_t(c)]=(n&&v)?v[0].handle:0;
+static bool dispatch52(command_list*c,uint32_t x,uint32_t y,uint32_t z){
+ sun_dispatch(c,x,y,z);
+ int i=selected52;if(i<0||last52!=c||internal)return false;
+ static std::atomic<uint32_t> depths[2]{};
+ static std::atomic<int> lastVariant{-1};
+ if(x==161&&y==91&&z==1)++quality::samples;
+ auto n=++counts52[i];
+ const uint64_t xy=(uint64_t(x)<<32)|y;
+ auto old=dims52[i].exchange(xy);
+ auto oz=depths[i].exchange(z);
+ auto prev=lastVariant.exchange(i);
+ uint64_t shape=(uint64_t(i)<<62)^(uint64_t(x)<<32)^(uint64_t(y)<<1)^uint64_t(z);
+ bool first_shape=false;{std::lock_guard<std::mutex> lk(dispatch_shape_mutex);first_shape=dispatch_shapes.insert(shape).second;}
+ if(n<=4||first_shape||n%1200==0){
+ char b[192];std::snprintf(b,sizeof(b),"Temporal %d dispatch %u x %u x %u call=%llu %s",i,x,y,z,(unsigned long long)n,old!=xy||oz!=z?"dimensions changed":prev!=i?"variant switch":"sample");
+ log(b,i?0x68ac43c82edb9cbcULL:0x50d9c35dc75c882aULL,temporal[i].load());}
+ return false;
 }
-static void noteDraw(command_list*c,uint32_t n,uint32_t k){
- if(hud::internal)return;
- if(armed.load()){std::lock_guard<std::mutex> g(traceLock);if(armed.load()){
- auto id=uint64_t(c);auto h=currentPS[id];
- if(legion_log&&(h==0x05e9b91a3a3efb7aULL||n<=6))fprintf(legion_log,"HUDTRACE draw=%u list=%llx hash=%016llx rtv=%llx n=%u\n",totalHits,id,h,targets[id],n);
- hits[totalHits++%512]={id,h,n,k};}}
+static void reset52(command_list*c){if(last52==c)selected52=-1;if(sun_cmd==c)sun_binding={};}
+static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const pipeline_subobject *subs,pipeline p){
+    if(internal||d->get_api()!=device_api::d3d12||!p.handle||!layout.handle)return;
+    if(!subs)return;
+    uint64_t hash=0;uint32_t slot=0;
+    for(uint32_t i=0;i<count;i++){
+        const auto &sub=subs[i];
+        if(sub.count!=1||!sub.data||(sub.type!=pipeline_subobject_type::compute_shader))continue;
+        const auto &s=*static_cast<const shader_desc*>(sub.data);
+        if(!s.code||!s.code_size)continue;
+        uint64_t h=fingerprint(s.code,s.code_size);
+        if(diag==3){std::lock_guard<std::mutex> lk(sun_mutex);sun_hashes[p.handle]=h;}
+        if(diag==3&&(h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL))temporal[h==0x50d9c35dc75c882aULL?0:1]=p.handle;
+        if(is_color(h)||h==packed_hash||h==rgb_hash||h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL||h==0xeb7760bc74752baaULL)log("Target layout",h,layout.handle);
+        if((sub.type==pipeline_subobject_type::compute_shader&&is_color(h))||
+            (sub.type==pipeline_subobject_type::pixel_shader&&(h==packed_hash||h==rgb_hash))){hash=h;slot=i;break;}
+    }
+    if(!is_color(hash))return;
+    log("Compute match before tracking",hash,p.handle);
+    if(diag==1)return;
+    std::unique_lock<std::shared_mutex> lk(state_mutex);
+    if(matches.find(p.handle)!=matches.end())return;
+    Match m;m.dev=d;m.hash=hash;m.layout=layout;
+    m.root=reinterpret_cast<ID3D12RootSignature*>(layout.handle);
+    log("Native shader matched",hash,p.handle);
+    ++color_seen;
+    // Carry the active preset onto pipelines created after startup (match intro, replay, resolution changes).
+    if(!active_color.empty())m.alt=make_color(m,active_color);
+    matches.emplace(p.handle,std::move(m));
 }
-static bool traceDraw(command_list*c,uint32_t n,uint32_t k,uint32_t first,uint32_t fi){
- noteDraw(c,n,k);return hud::draw(c,n,k,first,fi,false,0);
+static void destroy_pipeline(device*,pipeline p){
+    if(internal)return;
+    {std::lock_guard<std::mutex> lk(sun_mutex);sun_hashes.erase(p.handle);}
+    for(auto &t:temporal){auto expected=p.handle;t.compare_exchange_strong(expected,0);}
+    // Drop the lookup, but retain our PSO until device teardown.
+    std::unique_lock<std::shared_mutex> lk(state_mutex);if(matches.erase(p.handle))log("Color destroyed",color_hash,p.handle);
 }
-static bool traceIndex(command_list*c,uint32_t n,uint32_t k,uint32_t first,int32_t base,uint32_t fi){
- noteDraw(c,n,k);return hud::draw(c,n,k,first,fi,true,base);
+static void destroy_device(device *d){
+    std::vector<pipeline> owned;
+    {
+        std::unique_lock<std::shared_mutex> lk(state_mutex);
+        for(auto i=matches.begin();i!=matches.end();){if(i->second.dev==d)i=matches.erase(i);else ++i;}
+        auto i=devices.find(d);if(i!=devices.end()){owned=std::move(i->second.owned);devices.erase(i);}
+    }
+    Internal guard;for(auto p:owned)d->destroy_pipeline(p);
 }
-static bool traceCompute(command_list*c,uint32_t x,uint32_t y,uint32_t z){
- if(hud::internal||!armed.load())return false;
- std::lock_guard<std::mutex> g(traceLock);
- if(armed.load()&&(dispatches++<256||currentPS[uint64_t(c)]==0x599e8946c5916607ULL)&&legion_log)fprintf(legion_log,"CS list=%llx hash=%016llx groups=%u,%u,%u\n",uint64_t(c),currentPS[uint64_t(c)],x,y,z);
- return false;}
-static void finishTrace(){
- std::lock_guard<std::mutex> g(traceLock);
- if(pending==4){pending=3;totalHits=dispatches=0;targets.clear();currentPS.clear();armed=true;return;}
- if(pending>0)--pending;
- if(!armed.exchange(false))return;
- if(!legion_log)return;
- fprintf(legion_log,"TRACE draws=%u recording order only\n",totalHits);
- for(unsigned i=totalHits>512?totalHits-512:0;i<totalHits;i++){auto &h=hits[i%512];fprintf(legion_log,"%u list=%llx ps=%016llx count=%u instances=%u\n",i,h.list,h.ps,h.count,h.instances);}
- fprintf(legion_log,"DISPATCHES %u remaining=%d\n",dispatches,pending);fflush(legion_log);
- if(pending){targets.clear();currentPS.clear();totalHits=dispatches=0;armed=true;}}
-static void namesProbe(){
- if(!legion_log)return;
- auto base=(unsigned char*)GetModuleHandleW(nullptr);
- auto nt=(IMAGE_NT_HEADERS*)(base+((IMAGE_DOS_HEADER*)base)->e_lfanew);
- uintptr_t targets[512]{};unsigned tc=0;auto sec=IMAGE_FIRST_SECTION(nt);unsigned found=0;
- for(unsigned i=0;i<nt->FileHeader.NumberOfSections;i++)if(!memcmp(sec[i].Name,".rdata",6)){
- auto b=base+sec[i].VirtualAddress;size_t end=sec[i].Misc.VirtualSize;
- for(size_t j=0;j<end&&found<1024;){size_t start=j;while(j<end&&b[j]>=32&&b[j]<127)++j;
- if(j<end&&!b[j]&&j-start>=5&&j-start<128){std::string name((char*)b+start,j-start),low=name;for(auto &ch:low)ch=char(std::tolower((unsigned char)ch));
- if(low.find("motionblur")!=std::string::npos||low.find("depthoffield")!=std::string::npos||low.find("vignette")!=std::string::npos||low.find("filmgrain")!=std::string::npos||low.find("sharpen")!=std::string::npos||low.find("temporalupsample")!=std::string::npos||low.find("worldrendersettings")!=std::string::npos||low.find("postprocessaa")!=std::string::npos){if(tc<512)targets[tc++]=uintptr_t(b+start);fprintf(legion_log,"NAME rva=%llx %s\n",(unsigned long long)(b+start-base),name.c_str());++found;}}++j;}}
- for(unsigned i=0;i<nt->FileHeader.NumberOfSections;i++)if(!memcmp(sec[i].Name,".rdata",6)){
- auto b=base+sec[i].VirtualAddress;size_t end=sec[i].Misc.VirtualSize;
- for(size_t k=0;k+32<=end;k+=8){uintptr_t v;memcpy(&v,b+k,8);if(v<uintptr_t(base)||v>=uintptr_t(base)+nt->OptionalHeader.SizeOfImage)continue;
- for(unsigned t=0;t<tc;t++)if(v==targets[t]){unsigned w[6];memcpy(w,b+k+8,24);
- fprintf(legion_log,"SHARP_REF %s rva=%llx raw=%08x %08x %08x %08x %08x %08x\n",(const char*)v,(unsigned long long)(b+k-base),w[0],w[1],w[2],w[3],w[4],w[5]);}}}
- unsigned candidates=0;
- for(unsigned i=0;i<nt->FileHeader.NumberOfSections&&tc;i++){
- auto &section=sec[i];if(!(section.Characteristics&IMAGE_SCN_MEM_READ)||(section.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
- uintptr_t lo=uintptr_t(base),hi=lo+nt->OptionalHeader.SizeOfImage;
- unsigned char buf[65536+32];
- for(size_t k=0;k<section.Misc.VirtualSize;k+=65536){
- size_t len=section.Misc.VirtualSize-k;if(len>sizeof(buf))len=sizeof(buf);
- SIZE_T got=0;auto src=base+section.VirtualAddress+k;
- if(!ReadProcessMemory(GetCurrentProcess(),src,buf,len,&got))continue;
- for(size_t j=0;j<65536&&j+32<=got;j+=8){
- uintptr_t p,t;unsigned off;memcpy(&p,buf+j,8);if(p<lo||p>=hi)continue;
- memcpy(&t,buf+j+24,8);memcpy(&off,buf+j+16,4);if(t<lo||t>=hi||off>=65536)continue;
- for(unsigned q=0;q<tc;q++)if(p==targets[q]){
- fprintf(legion_log,"FIELD_CANDIDATE %s off=0x%x typeRVA=%llx entryRVA=%llx\n",(const char*)p,off,(unsigned long long)(t-lo),(unsigned long long)(src+j-base));++candidates;break;}
- }}}
- fprintf(legion_log,"FIELD_TOTAL %u\n",candidates);
- fprintf(legion_log,"NAME_COUNT %u\n",found);fflush(legion_log);}
+static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
+    if(sun_enabled.load(std::memory_order_relaxed)&&!internal&&(stages==pipeline_stage::all||stages==pipeline_stage::all_compute)){sun_cmd=cmd;sun_binding={};std::lock_guard<std::mutex> lk(sun_mutex);auto i=sun_hashes.find(p.handle);if(i!=sun_hashes.end())sun_binding.hash=i->second;}
+    if(!internal){last52=cmd;selected52=!p.handle?-1:p.handle==temporal[0].load()?0:p.handle==temporal[1].load()?1:-1;}
+    if(internal||!enabled.load(std::memory_order_relaxed)||!p.handle||
+        (stages!=pipeline_stage::all&&stages!=pipeline_stage::all_graphics&&stages!=pipeline_stage::all_compute))return;
+    std::shared_lock<std::shared_mutex> lk(state_mutex);
+    auto it=matches.find(p.handle);if(it==matches.end()||!it->second.alt.handle)return;
+    const auto &m=it->second;
+    if(!is_color(m.hash)&&!remove_sharp.load(std::memory_order_relaxed))return;
+    // 'all' deliberately avoids changing blend factor or primitive topology in ReShade's D3D12 implementation.
+    if(cmd->get_device()!=m.dev||stages==pipeline_stage::all_graphics)return;
+    Internal guard;
+    if(!color_hits.load())log("First color bind begin",m.hash,m.alt.handle);
+    reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native())->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(m.alt.handle));
+    if(!color_hits.load())log("First color bind returned",m.hash,m.alt.handle);
+    if(is_color(m.hash)){++color_hits;sun_binding.replaced=true;}else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
+}
+static void apply_values(){
+    pending=false;
+    if(ui_values==applied&&ui_values==neutral)return;
+    Bytes code;
+    if(ui_values!=neutral){
+        code=compile(compensated.c_str(),L"csSingleMip",L"cs_6_0",&ui_values);
+        if(code.empty()){ui_status="Shader compile failed; previous settings retained. See log.";return;}
+    }
+    std::unique_lock<std::shared_mutex> lk(state_mutex);
+    if(matches.empty()){ui_status="No scene pipeline yet; retry Apply after kickoff";return;}
+    // Commit all new variants together, or keep the previous settings.
+    std::unordered_map<device*,size_t> needs;
+    for(auto &it:matches)if(is_color(it.second.hash)&&!code.empty())++needs[it.second.dev];
+    for(auto &it:needs)if(devices[it.first].owned.size()+it.second>limit_per_device){
+        ui_status="Safe PSO cache limit reached; restart game for further changes.";return;
+    }
+    std::vector<std::pair<Match*,pipeline>> next;
+    for(auto &it:matches)if(is_color(it.second.hash)){
+        auto p=make_color(it.second,code);
+        if(!code.empty()&&!p.handle){ui_status="Native PSO creation failed; previous settings retained.";return;}
+        next.emplace_back(&it.second,p);
+    }
+    for(auto &it:next)it.first->alt=it.second;
+    active_color=std::move(code);applied=ui_values;
+    ui_status=applied==neutral?"Neutral (stock scene shader)":"Applied to the native scene pipeline";
+    save_ini();
+    log("Graphics values applied",color_hash);
+}
+struct NVSDK_NGX_Parameter;
+static std::atomic<int> ngx53{0};
 
-static bool enabled=false,lateTest=true;
-static unsigned frame=0,callbacks=0,applied=0,blocked=0,present_fallbacks=0;
-static std::unordered_map<effect_runtime*,unsigned> begin_frame;
-static std::unordered_map<effect_runtime*,std::unordered_map<uint64_t,resource_view>> present_rtvs;
-struct GraphicsSettings{
- float bloom=0,threshold=.75f,radius=6,ca=0;
- float vignette=0,exposure=0,contrast=1,saturation=1;
- float temperature=0,lighting=1,width=1920,height=1080;
- float hdr=0,pad0=.65f,pad1=.75f,pad2=1.5f;
- float hud=2,topZone=.15f,bottomZone=.14f,fade=.04f;
- float side=.35f,radar=.12f,radarHeight=.20f,preview=0;
- float hudDiff=.008f,spare1=0,spare2=0,spare3=0;
-};
-static_assert(sizeof(GraphicsSettings)==28*sizeof(float),"HLSL constant layout");
-static GraphicsSettings settings;
-static const char* shader_source=R"HLSL(
-cbuffer Settings:register(b0){
- float bloom,threshold,radius,ca;
- float vignette,exposure,contrast,saturation;
- float temperature,lighting,width,height;
- float hdr,pad0,pad1,pad2;
- float hud,topZone,bottomZone,fade;
- float side,radar,radarHeight,preview;
- float hudDiff,spare1,spare2,spare3;
-};
-Texture2D<float4> Scene:register(t0);
-Texture2D<float4> PreHUD:register(t1);
-float4 VS(uint id:SV_VertexID):SV_Position{
- return float4(id==2?3:-1,id==1?-3:1,0,1);
+// Observe actual NGX calls, preserving arguments and return codes.
+namespace ngx57 {
+using Create=int (__cdecl *)(ID3D12GraphicsCommandList*,int,void*,void**);
+using Eval=int (__cdecl *)(ID3D12GraphicsCommandList*,const void*,const void*,void*);
+using Release=int (__cdecl *)(void*);
+static Create create=nullptr;static Eval eval=nullptr;static Release release=nullptr;
+static std::atomic<uint64_t> nc{0},ne{0},nr{0};
+static std::mutex install_mutex;
+static bool installed=false,attempted=false;
+static int __cdecl on_create(ID3D12GraphicsCommandList* c,int feature,void* p,void** h){
+ int rc=create(c,feature,p,h);++nc;
+ char msg[128];std::snprintf(msg,sizeof(msg),"NGX CreateFeature feature=%d result=%08x",feature,unsigned(rc));
+ log(msg,0,rc==1&&h?reinterpret_cast<uintptr_t>(*h):0);return rc;
 }
-float3 color(float2 uv){int2 p=int2(saturate(uv)*float2(width,height));p=clamp(p,int2(0,0),int2(width-1,height-1));return hud>1.5?PreHUD.Load(int3(p,0)).rgb:Scene.Load(int3(p,0)).rgb;}
-float3 filtered(float2 uv){
- float2 p=uv*float2(width,height)-.5,f=frac(p),d=1/float2(width,height),q=(floor(p)+.5)*d;
- return lerp(lerp(color(q),color(q+float2(d.x,0)),f.x),lerp(color(q+float2(0,d.y)),color(q+d),f.x),f.y);}
-float difference(int2 p){
- p=clamp(p,int2(0,0),int2(width-1,height-1));
- float3 a=Scene.Load(int3(p,0)).rgb,b=PreHUD.Load(int3(p,0)).rgb;
- float3 d=abs(a-b);return max(d.r,max(d.g,d.b));
+static int __cdecl on_eval(ID3D12GraphicsCommandList* c,const void* h,const void* p,void* cb){
+ int rc=eval(c,h,p,cb);auto n=++ne;
+ if(n<=4||n%600==0||rc!=1){char msg[128];std::snprintf(msg,sizeof(msg),"NGX EvaluateFeature call=%llu result=%08x",(unsigned long long)n,unsigned(rc));log(msg,0,reinterpret_cast<uintptr_t>(h));}return rc;
 }
-float4 PS(float4 pos:SV_Position):SV_Target{
- float2 uv=pos.xy/float2(width,height),px=1/float2(width,height);
- float2 radial=uv-.5;float3 col=color(uv);
- float3 originalRGB=Scene.Load(int3(int2(pos.xy),0)).rgb;float protect=0;
- if(hud>1.5){
- int2 p=int2(pos.xy);float d=difference(p);
- // One-pixel expansion protects anti-aliased UI edges too.
- d=max(d,difference(p+int2(1,0)));d=max(d,difference(p+int2(-1,0)));
- d=max(d,difference(p+int2(0,1)));d=max(d,difference(p+int2(0,-1)));
- protect=smoothstep(max(.0001,hudDiff),max(.0002,hudDiff*2.0),d);
- if(preview>.5)return float4(lerp(originalRGB,float3(0,1,.45),protect*.65),1);
- if(protect>=1)return Scene.Load(int3(p,0));
- }else if(hud>.5){
- float ex=min(uv.x,1-uv.x),ey=1-uv.y;
- float corners=max(ex-side,min(uv.y-topZone,ey-bottomZone));
- float mapDist=max(abs(radial.x)-radar,ey-radarHeight);
- float dist=min(side>0?corners:2.0,radar>0?mapDist:2.0);
- protect=1-smoothstep(0.0,max(.0001,fade),dist);
- if(preview>.5)return float4(lerp(col,float3(0,1,.45),protect*.65),1);
- if(protect>=1)return Scene.Load(int3(int2(pos.xy),0));
+static int __cdecl on_release(void* h){int rc=release(h);++nr;log("NGX ReleaseFeature",unsigned(rc),reinterpret_cast<uintptr_t>(h));return rc;}
+static void tick(){
+ std::lock_guard<std::mutex> lk(install_mutex);
+ if(attempted)return;
+ HMODULE m=nullptr;if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN,L"_nvngx.dll",&m))return;
+ attempted=true;
+ auto init=MH_Initialize();if(init!=MH_OK&&init!=MH_ERROR_ALREADY_INITIALIZED){log("NGX hook initialization failed",init);return;}
+ auto hook=[&](const char* name,LPVOID detour,LPVOID* original){
+ auto target=reinterpret_cast<LPVOID>(GetProcAddress(m,name));if(!target){log(name,0);return;}
+ auto rc=MH_CreateHook(target,detour,original);if(rc==MH_OK)rc=MH_EnableHook(target);
+ log(name,unsigned(rc),reinterpret_cast<uintptr_t>(target));
+ };
+ hook("NVSDK_NGX_D3D12_CreateFeature",reinterpret_cast<LPVOID>(&on_create),reinterpret_cast<LPVOID*>(&create));
+ hook("NVSDK_NGX_D3D12_EvaluateFeature",reinterpret_cast<LPVOID>(&on_eval),reinterpret_cast<LPVOID*>(&eval));
+ hook("NVSDK_NGX_D3D12_ReleaseFeature",reinterpret_cast<LPVOID>(&on_release),reinterpret_cast<LPVOID*>(&release));
+ installed=true;
+}
+}
+
+static void probe53(){
+ static std::atomic<ULONGLONG> next{0};
+ auto now=GetTickCount64(),due=next.load();
+ if(ngx53.load()==3||now<due||!next.compare_exchange_strong(due,now+5000))return;
+ static bool opt=GetPrivateProfileIntW(L"DLSS",L"ProbeHost",0,ini_path.c_str())!=0;
+ using Query=int (__cdecl *)(NVSDK_NGX_Parameter**);
+ using Release=int (__cdecl *)(NVSDK_NGX_Parameter*);
+ for(auto name:{L"_nvngx.dll",L"nvngx.dll",L"nvngx_dlss.dll"}){
+ HMODULE mod=nullptr;if(!GetModuleHandleExW(0,name,&mod))continue;
+ auto q=reinterpret_cast<Query>(GetProcAddress(mod,"NVSDK_NGX_D3D12_GetCapabilityParameters"));
+ auto freeParams=reinterpret_cast<Release>(GetProcAddress(mod,"NVSDK_NGX_D3D12_DestroyParameters"));
+ auto ev=GetProcAddress(mod,"NVSDK_NGX_D3D12_EvaluateFeature");
+ auto create=GetProcAddress(mod,"NVSDK_NGX_D3D12_CreateFeature");
+ char msg[180];std::snprintf(msg,sizeof(msg),"DLSS host %ls query=%d destroy=%d create=%d eval=%d",name,int(q!=nullptr),int(freeParams!=nullptr),int(create!=nullptr),int(ev!=nullptr));log(msg);
+ if(q&&freeParams){
+ ngx53.store(2);
+ if(opt){
+ NVSDK_NGX_Parameter *params=nullptr;
+ auto hr=q(&params);log("DLSS host capability query result",unsigned(hr));
+ if(hr==1&&params){auto rc=freeParams(params);log("DLSS parameter release",unsigned(rc));ngx53.store(3);}
  }
- if(ca>0){float r=length(radial)*1.41421356;
- if(r>pad0){float t=saturate((r-pad0)/max(.0001,1-pad0));
- float w=lerp(t,t*t*(3-2*t),pad1);
- float2 off=normalize(radial)*px*min(pad2,ca*1.5*w);
- col.r=filtered(uv+off).r;col.b=filtered(uv-off).b;}}
- if(bloom>0){
- float3 glow=0;float cutoff=threshold*.65;float knee=max(.08,cutoff*.5);
- [unroll]for(int j=0;j<8;j++){
- float a=6.2831853*j/8;float2 o=float2(cos(a),sin(a))*px*radius;
- float3 c=max(color(uv+o),0);float peak=max(c.r,max(c.g,c.b));
- float soft=saturate((peak-cutoff+knee)/(2*knee));
- float contribution=max(peak-cutoff,soft*soft*knee)/max(peak,.001);
- glow+=c*saturate(contribution);}
- col+=glow*(bloom*.25);}
- col*=exp2(exposure)*lighting;col=(col-.5)*contrast+.5;
- float lum=dot(col,float3(.2126,.7152,.0722));col=lerp(lum.xxx,col,saturation);
- col*=float3(1+temperature*.12,1,1-temperature*.12);
- col*=1-vignette*smoothstep(.25,.7,length(radial));
- return float4(lerp(hdr>.5?max(col,0):saturate(col),originalRGB,protect),Scene.Load(int3(int2(pos.xy),0)).a);
-}
-)HLSL";
-struct Native{device*d=nullptr;pipeline_layout layout={0};pipeline pipe={0};resource copy={0};resource_view srv={0};format fmt=format::unknown,resource_fmt=format::unknown;uint32_t width=0,height=0;bool failed=false;};
-static std::unordered_map<effect_runtime*,Native> native_targets;
-static const char* native_status="Disabled: enable display-color test";
-static bool create_native(Native&x,device*d,format fmt,const resource_desc&desc){
- x.d=d;x.fmt=fmt;x.resource_fmt=desc.texture.format;x.width=desc.texture.width;x.height=desc.texture.height;
- constant_range cr{};cr.count=28;cr.visibility=shader_stage::pixel;
- descriptor_range dr{};dr.count=2;dr.type=descriptor_type::shader_resource_view;dr.visibility=shader_stage::pixel;
- pipeline_layout_param params[]={pipeline_layout_param(cr),pipeline_layout_param(dr)};
- if(!d->create_pipeline_layout(2,params,&x.layout))return false;
- ID3DBlob *vs=nullptr,*ps=nullptr,*err=nullptr;
- auto compile=[&](const char*entry,const char*profile,ID3DBlob**out){HRESULT hr=D3DCompile(shader_source,strlen(shader_source),nullptr,nullptr,nullptr,entry,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,out,&err);if(err){if(legion_log)fprintf(legion_log,"SHADER %s: %s\n",entry,(const char*)err->GetBufferPointer());err->Release();err=nullptr;}return SUCCEEDED(hr);};
- if(!compile("VS","vs_5_0",&vs)||!compile("PS","ps_5_0",&ps)){if(vs)vs->Release();if(ps)ps->Release();return false;}
- shader_desc v{},p{};v.code=vs->GetBufferPointer();v.code_size=vs->GetBufferSize();p.code=ps->GetBufferPointer();p.code_size=ps->GetBufferSize();
- blend_desc blend{};rasterizer_desc raster{};raster.cull_mode=cull_mode::none;depth_stencil_desc depth{};depth.depth_enable=false;depth.depth_write_mask=false;
- primitive_topology topology=primitive_topology::triangle_list;uint32_t one=1;
- pipeline_subobject sub[]={{pipeline_subobject_type::vertex_shader,1,&v},{pipeline_subobject_type::pixel_shader,1,&p},{pipeline_subobject_type::blend_state,1,&blend},{pipeline_subobject_type::rasterizer_state,1,&raster},{pipeline_subobject_type::depth_stencil_state,1,&depth},{pipeline_subobject_type::primitive_topology,1,&topology},{pipeline_subobject_type::render_target_formats,1,&fmt},{pipeline_subobject_type::sample_count,1,&one},{pipeline_subobject_type::viewport_count,1,&one}};
- bool ok=d->create_pipeline(x.layout,(uint32_t)(sizeof(sub)/sizeof(sub[0])),sub,&x.pipe);vs->Release();ps->Release();if(!ok)return false;
- resource_desc copy(desc.texture.width,desc.texture.height,1,1,desc.texture.format,1,memory_heap::default_,resource_usage::copy_dest|resource_usage::shader_resource);
- if(!d->create_resource(copy,nullptr,resource_usage::shader_resource,&x.copy))return false;
- return d->create_resource_view(x.copy,resource_usage::shader_resource,resource_view_desc(fmt),&x.srv);
-}
-static void release_native(Native&x){if(!x.d)return;if(x.srv.handle)x.d->destroy_resource_view(x.srv);if(x.copy.handle)x.d->destroy_resource(x.copy);if(x.pipe.handle)x.d->destroy_pipeline(x.pipe);if(x.layout.handle)x.d->destroy_pipeline_layout(x.layout);}
-
-
-static bool neutral(const GraphicsSettings&s){return !(s.preview>.5f&&s.hud>.5f)&&s.bloom==0&&s.ca==0&&s.vignette==0&&s.exposure==0&&s.contrast==1&&s.saturation==1&&s.temperature==0&&s.lighting==1;}
-static void apply_color(effect_runtime*r,command_list*c,resource_view rtv,resource_usage target_state){
- if(!r||!c)return;auto*d=r->get_device();if(d->get_api()!=device_api::d3d12)return;
- if(!enabled){native_status="Disabled";return;}
- if(neutral(settings)){native_status="Enabled; all color controls neutral";return;}
- if(!rtv.handle){++blocked;native_status="No effect render target";return;}
- auto target=d->get_resource_from_view(rtv);if(!target.handle){++blocked;native_status="Cannot resolve effect render target";return;}
- auto desc=d->get_resource_desc(target);
- if(desc.type!=resource_type::texture_2d||desc.texture.samples!=1||desc.texture.levels!=1||desc.texture.depth_or_layers!=1){++blocked;native_status="Unsupported target shape";return;}
- auto fmt=d->get_resource_view_desc(rtv).format;
- if(fmt==format::unknown)fmt=format_to_default_typed(desc.texture.format);
- if(fmt!=format::r10g10b10a2_unorm&&fmt!=format::r8g8b8a8_unorm&&fmt!=format::b8g8r8a8_unorm&&fmt!=format::r16g16b16a16_float&&fmt!=format::r11g11b10_float){++blocked;native_status="Unsupported display format";return;}
- if(format_to_typeless(fmt)!=format_to_typeless(desc.texture.format)){++blocked;native_status="Incompatible display format";return;}
- resource_view pre={0};
- if(settings.hud>1.5f){
-  pre=hud::get(target,fmt,frame,r->get_command_queue());
-  if(!pre.handle){++blocked;native_status="HUD strict: no same-frame scene snapshot; color pass skipped";return;}
+ FreeLibrary(mod);return;
  }
- auto&x=native_targets[r];
- if(x.d&&(x.d!=d||x.fmt!=fmt||x.resource_fmt!=desc.texture.format||x.width!=desc.texture.width||x.height!=desc.texture.height)){
-  // Only synchronize when a runtime target changes, never per frame.
-  r->get_command_queue()->wait_idle();release_native(x);x=Native{};
+ FreeLibrary(mod);
  }
- if(!x.pipe.handle&&!x.failed){if(!create_native(x,d,fmt,desc)){release_native(x);x=Native{};x.d=d;x.fmt=fmt;x.resource_fmt=desc.texture.format;x.width=desc.texture.width;x.height=desc.texture.height;x.failed=true;}}
- if(x.failed||!x.srv.handle){++blocked;native_status="Native pipeline creation failed; see log";return;}
- hud::internal=true;
- resource rr[]={target,x.copy};
- resource_usage before[]={target_state,resource_usage::shader_resource},after[]={resource_usage::copy_source,resource_usage::copy_dest},render[]={resource_usage::render_target,resource_usage::shader_resource};
- c->barrier(2,rr,before,after);c->copy_resource(target,x.copy);c->barrier(2,rr,after,render);
- c->bind_pipeline(pipeline_stage::all_graphics,x.pipe);
- c->bind_render_targets_and_depth_stencil(1,&rtv,{0});
- viewport v{};v.width=float(x.width);v.height=float(x.height);v.max_depth=1;
- rect sc{0,0,int32_t(x.width),int32_t(x.height)};c->bind_viewports(0,1,&v);c->bind_scissor_rects(0,1,&sc);
- c->bind_pipeline_state(dynamic_state::primitive_topology,uint32_t(primitive_topology::triangle_list));
- auto cfg=settings;cfg.width=float(x.width);cfg.height=float(x.height);cfg.hdr=(fmt==format::r16g16b16a16_float||fmt==format::r11g11b10_float)?1.f:0.f;
- resource_view views[]={x.srv,pre.handle?pre:x.srv};
- descriptor_table_update u{};u.count=2;u.type=descriptor_type::shader_resource_view;u.descriptors=views;
- c->push_descriptors(shader_stage::pixel,x.layout,1,u);c->push_constants(shader_stage::pixel,x.layout,0,0,28,&cfg);c->draw(3,1,0,0);
- if(target_state!=resource_usage::render_target)c->barrier(target,resource_usage::render_target,target_state);
- hud::internal=false;
- ++applied;native_status=pre.handle?"Scene-difference HUD pass applied (validate preview)":target_state==resource_usage::present?"Display-color applied (present fallback)":"Display-color pass applied";
- if(applied==1&&legion_log){fprintf(legion_log,"FIRST_APPLIED %ux%u fmt=%u\n",x.width,x.height,unsigned(fmt));fflush(legion_log);}
+ if(ngx53.exchange(1)==0)log("DLSS host query exports unavailable; native temporal retained");
 }
-static void begin_effects(effect_runtime*r,command_list*c,resource_view rtv,resource_view){
- if(!r||!c||r->get_device()->get_api()!=device_api::d3d12)return;std::lock_guard<std::mutex>l(mx);++callbacks;
- if(begin_frame.count(r)&&begin_frame[r]==frame)return;const auto prev=applied;if(rtv.handle)apply_color(r,c,rtv,resource_usage::render_target);if(applied!=prev)begin_frame[r]=frame;
+static bool main_runtime(effect_runtime*rt){
+ if(!rt||!rt->get_device()||rt->get_device()->get_api()!=device_api::d3d12)return false;
+ auto buffer=rt->get_back_buffer(0);if(!buffer.handle)return false;
+ auto d=rt->get_device()->get_resource_desc(buffer);
+ return d.texture.width>=640&&d.texture.height>=360;
 }
-static void destroy_runtime(effect_runtime*r){
- std::lock_guard<std::mutex>l(mx);auto i=native_targets.find(r);auto j=present_rtvs.find(r);
- if(i!=native_targets.end()||j!=present_rtvs.end()){r->get_command_queue()->wait_idle();if(i!=native_targets.end()){release_native(i->second);native_targets.erase(i);}if(j!=present_rtvs.end()){for(auto&v:j->second)if(v.second.handle)r->get_device()->destroy_resource_view(v.second);present_rtvs.erase(j);}}
- r->get_command_queue()->wait_idle();hud::destroy(r);
- begin_frame.erase(r);
-}
-static void present(effect_runtime*r){
- if(!r||r->get_device()->get_api()!=device_api::d3d12)return;
- std::lock_guard<std::mutex>l(mx);
- hud::active=enabled&&settings.hud>1.5f;
- if(hud::active.load())hud::prepare(r,r->get_current_back_buffer(),frame);
- fb::tick();fb::ownerTick();
- // ReShade can skip begin_effects when no FX techniques are installed. Apply once in
- // present instead, on its immediate graphics command list, with PRESENT barriers.
- if(lateTest&&enabled&&!neutral(settings)&&(!begin_frame.count(r)||begin_frame[r]!=frame)){
- auto*d=r->get_device();auto target=r->get_current_back_buffer();if(target.handle){
- auto desc=d->get_resource_desc(target);if(desc.type==resource_type::texture_2d&&desc.texture.samples==1){
- auto&v=present_rtvs[r][target.handle];if(!v.handle){auto f=format_to_default_typed(desc.texture.format);if(!d->create_resource_view(target,resource_usage::render_target,resource_view_desc(f),&v)){++blocked;native_status="Present fallback RTV creation failed";}}
- if(v.handle){++present_fallbacks;apply_color(r,r->get_command_queue()->get_immediate_command_list(),v,resource_usage::present);}
+static void auto_apply(effect_runtime*rt){
+ if(diag!=3||!main_runtime(rt))return;
+ if(counts52[0].load()>120||counts52[1].load()>120)probe53();
+ if(!ui_enabled||!pending||GetTickCount64()-last_change<160)return;
+ {std::shared_lock<std::shared_mutex> lk(state_mutex);if(matches.empty()){
+   if(!waiting_for_scene_logged.exchange(true))log("Startup graphics activation waiting for matched scene shader");
+   return;
  }}
- }
- finishTrace();++frame;hud::next(frame);if(legion_log&&frame%300==0){fprintf(legion_log,"FRAME %u enabled=%u callbacks=%u present_fallbacks=%u applied=%u blocked=%u status=%s\n",frame,unsigned(enabled),callbacks,present_fallbacks,applied,blocked,native_status);fflush(legion_log);}
+ apply_values();
 }
-static void overlay(effect_runtime*){std::lock_guard<std::mutex>l(mx);ImGui::TextUnformatted("FC27 Enhanced v0.12 | HUD / native settings EXP");
- ImGui::Checkbox("Enable graphics effects",&enabled);
- ImGui::TextWrapped("%s",native_status);ImGui::Text("Effect callbacks %u | fallback %u | applied %u | blocked %u",callbacks,present_fallbacks,applied,blocked);
- ImGui::TextDisabled("VMB deferred. Native settings are opt-in; test in offline modes.");
- ImGui::Separator();ImGui::TextUnformatted("Native DLSS / DLAA (experimental)");
- ImGui::TextWrapped("%s",fb::status.c_str());
- ImGui::Text("Live candidates %zu | scanned %.0f MiB",fb::objects.size(),double(fb::scanned)/1048576.0);
- if(!fb::scanning){if(ImGui::Button("Scan live native settings")){fb::ownerScanning=false;fb::start();}}
- else {if(ImGui::Button("Stop live scan")){fb::scanning=false;fb::status="Scan stopped; validated candidates retained";}}
- if(fb::layoutOk&&!fb::objects.empty()){
-  ImGui::TextDisabled("Close the external switch before applying a native mode.");
-  if(ImGui::Button("DLSS Ultra Performance##native"))fb::mode(0x400);
-  ImGui::SameLine();if(ImGui::Button("DLSS Performance##native"))fb::mode(0x401);
-  if(ImGui::Button("DLSS Balanced##native"))fb::mode(0x402);
-  ImGui::SameLine();if(ImGui::Button("DLSS Quality##native"))fb::mode(0x403);
-  if(ImGui::Button("DLAA##native"))fb::mode(0x406);
-  ImGui::SameLine();if(ImGui::Button("Restore native settings"))fb::restore();
- }
- if(!fb::sharpFields.empty()&&fb::layoutOk&&!fb::objects.empty()){if(ImGui::Button("Remove validated native sharpening"))fb::sharpen();}
- else ImGui::TextDisabled("Native sharpening writes locked: separate owner not proven.");
- if(!fb::ownerScanning){if(ImGui::Button("Resolve native sharpening owner (read-only)")){fb::scanning=false;fb::startOwners();}}
- else if(ImGui::Button("Stop sharpening owner scan")){fb::ownerScanning=false;fb::status="Sharpening scan stopped";}
- ImGui::Separator();
- ImGui::TextUnformatted("DLSS Switch v1.3 bridge | select DLSS family in tray first");
- static const char* msg="No request sent";
- const char* labels[]={"Toggle upscaling","Ultra Performance","Performance","Balanced","Quality","Native AA (DLAA if DLSS selected)","Toggle DLSS / FSR"};
- for(int k=0;k<7;k++){if(k%2)ImGui::SameLine();if(ImGui::Button(labels[k])){
- HWND h=FindWindowW(nullptr,L"FC 27 DLSS Switch");
- msg=!h?"Start FC 27 DLSS Switch first":PostMessageW(h,WM_HOTKEY,100+k,0)?"Request queued; verify switch OSD":"Request blocked";}}
- ImGui::TextUnformatted(msg);
- if(ImGui::Button("Test color pass")){enabled=true;settings=GraphicsSettings{};settings.saturation=0;settings.vignette=.85f;}
- ImGui::Text("Read-only scene pipelines: %u",matched.load());
- ImGui::Text("Velocity candidate pipelines: %u",velocitySeen.load());
- ImGui::Checkbox("Present fallback (also affects ReShade UI)",&lateTest);
- ImGui::Separator();ImGui::TextUnformatted("HUD protection");
- int protect=int(settings.hud);
- const char* protectionModes[]={"Off (final display)","Legacy zones (v0.11)","Scene-difference (strict experimental)"};
- if(ImGui::Combo("Protection mode",&protect,protectionModes,3))settings.hud=float(protect);
- auto flag=[](const char* label,float& v){bool b=v>.5f;if(ImGui::Checkbox(label,&b))v=b?1.f:0.f;};
- flag("Preview protected pixels",settings.preview);
- if(settings.hud>1.5f){
-  ImGui::TextWrapped("The first frames teach the capture which queue owns each command list. Compare the captured scene with final output. Changed pixels are protected. If no matching submitted backbuffer snapshot exists, graphics effects are skipped. Verify the preview: green should cover UI, not the pitch.");
-  ImGui::SliderFloat("Pixel difference threshold",&settings.hudDiff,.001f,.08f,"%.3f");
-  hud::ui();
- }else if(settings.hud>.5f){
-  ImGui::TextDisabled("Legacy fallback also protects the pitch inside the zones.");
-  ImGui::SliderFloat("Corner width",&settings.side,0,.5f);
-  ImGui::SliderFloat("Scoreboard height",&settings.topZone,0,.35f);
-  ImGui::SliderFloat("Player bar height",&settings.bottomZone,0,.35f);
-  ImGui::SliderFloat("Radar half width",&settings.radar,0,.3f);
-  ImGui::SliderFloat("Radar height",&settings.radarHeight,0,.4f);
-  ImGui::SliderFloat("Zone feather",&settings.fade,0,.15f);
- }
- hud::active=enabled&&settings.hud>1.5f;
- if(ImGui::Button("Capture next 3 frames (draw + compute)")){std::lock_guard<std::mutex> g(traceLock);if(!pending)pending=4;}
- if(ImGui::Button("Scan DLSS and sharpening fields"))namesProbe();
- if(ImGui::Button("Check DLSS modules")){const bool sl=GetModuleHandleW(L"sl.interposer.dll")!=nullptr,dl=GetModuleHandleW(L"sl.dlss.dll")!=nullptr,ng=GetModuleHandleW(L"nvngx_dlss.dll")!=nullptr;if(legion_log){fprintf(legion_log,"MODULES interposer=%d sl_dlss=%d nvngx_dlss=%d\n",int(sl),int(dl),int(ng));fflush(legion_log);}}
- if(ImGui::Button("Reset color"))settings=GraphicsSettings{};
- ImGui::SliderFloat("Soft bloom",&settings.bloom,0,2);ImGui::SliderFloat("Bloom threshold",&settings.threshold,0,1);ImGui::SliderFloat("Bloom radius",&settings.radius,1,20);
- ImGui::SliderFloat("CA intensity (1 = 100%)",&settings.ca,0,2);
- ImGui::SliderFloat("CA protected center",&settings.pad0,0,1);
- ImGui::SliderFloat("CA smooth falloff",&settings.pad1,0,1);
- ImGui::SliderFloat("CA cap (pixels)",&settings.pad2,0,5);ImGui::SliderFloat("Vignette",&settings.vignette,0,1);
- ImGui::SliderFloat("Exposure",&settings.exposure,-1,1);ImGui::SliderFloat("Display lighting",&settings.lighting,0,2);ImGui::SliderFloat("Contrast",&settings.contrast,.5,1.5);
- ImGui::SliderFloat("Saturation",&settings.saturation,0,2);ImGui::SliderFloat("Temperature",&settings.temperature,-1,1);
+static void present55(effect_runtime *rt){
+ if(!main_runtime(rt))return;
+ auto_apply(rt);
+ if(rt&&rt->get_device()->get_api()==device_api::d3d12){static bool observe=GetPrivateProfileIntW(L"DLSS",L"ObserveNGX",0,ini_path.c_str())!=0;if(observe)ngx57::tick();}
+ if(!quality::armed.load()||rt->get_device()->get_api()!=device_api::d3d12)return;
+ auto desc=rt->get_device()->get_resource_desc(rt->get_back_buffer(0));
+ if(desc.texture.width==1920&&desc.texture.height==1080)quality::tick(rt);
+ else quality::samples.store(0);
 }
-BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
- if(reason==DLL_PROCESS_ATTACH){if(!reshade::register_addon(m))return FALSE;
- wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(m,p,MAX_PATH);if(n&&n<MAX_PATH){std::wstring path(p,n);path.resize(path.find_last_of(L'.'));legion_log=_wfopen((path+L".log").c_str(),L"w");}
- if(legion_log){fprintf(legion_log,"FC27 Enhanced v0.12 EXP | scene-difference HUD / validated native settings\n");fflush(legion_log);}
- using reshade::addon_event;reshade::register_event<addon_event::init_pipeline>(remember);
-reshade::register_event<addon_event::destroy_pipeline>(forgetPipe);
-reshade::register_event<addon_event::bind_pipeline>(bindPS);
- reshade::register_event<addon_event::begin_render_pass>(hud::begin);
- reshade::register_event<addon_event::end_render_pass>(hud::end);
- reshade::register_event<addon_event::reset_command_list>(hud::reset);
- reshade::register_event<addon_event::destroy_command_list>(hud::forget);
- reshade::register_event<addon_event::execute_command_list>(hud::execute);
-reshade::register_event<addon_event::bind_render_targets_and_depth_stencil>(traceRT);reshade::register_event<addon_event::dispatch>(traceCompute);reshade::register_event<addon_event::draw>(traceDraw);
-reshade::register_event<addon_event::draw_indexed>(traceIndex);reshade::register_event<addon_event::reshade_begin_effects>(begin_effects);
- reshade::register_event<addon_event::destroy_effect_runtime>(destroy_runtime);
- reshade::register_event<addon_event::reshade_present>(present);
- reshade::register_overlay("FC27 Enhanced",overlay);
- }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FC27 Enhanced",overlay);reshade::unregister_addon(m);if(legion_log)fclose(legion_log);}return TRUE;
+static void overlay(effect_runtime*rt){
+    if(!main_runtime(rt))return;
+    ImGui::TextUnformatted("FC27 Enhanced v0.58a Sunshine probe");
+    ImGui::Text("Diagnostic mode %u",diag);
+    bool capture=sun_enabled.load();
+    if(ImGui::Checkbox("Sunshine capture (enable after kickoff)",&capture)){sun_enabled.store(capture);log(capture?"Sunshine capture enabled":"Sunshine capture disabled");}
+    ImGui::Text("Color dispatches: %llu / replaced %llu",(unsigned long long)sun_color.load(),(unsigned long long)sun_replaced.load());
+    if(diag<3){ImGui::TextUnformatted("Isolation test: enhancements disabled.");return;}
+    if(ImGui::CollapsingHeader("Temporal scope / dispatch activity")){
+        static uint64_t prev[2]={};
+        for(int i=0;i<2;i++){auto n=counts52[i].load(),d=dims52[i].load();
+        ImGui::Text("Resolve %d: %llu calls | groups %u x %u",i,(unsigned long long)n,unsigned(d>>32),unsigned(d));
+        ImGui::ProgressBar(n!=prev[i]?1.f:0.f,ImVec2(-1,12),n!=prev[i]?"Active":"Idle");prev[i]=n;}
+        ImGui::TextWrapped("Dispatch activity only, not pixel velocity.");
+    }
+    if(ImGui::Checkbox("Enable enhancements",&ui_enabled)){enabled.store(ui_enabled);if(ui_enabled&&ui_values!=applied)pending=true;save_ini();}
+
+    if(ImGui::Checkbox("Suppress native sharpening (restart required)",&ui_sharp))save_ini();
+    ImGui::Text("Sharpen replacement requests: packed %llu / RGB %llu",(unsigned long long)packed_hits.load(),(unsigned long long)rgb_hits.load());
+    const char* labels[]={"Exposure (EV)","Saturation","Contrast","Vignette","Defocus","Chromatic aberration","Filmic tonemap blend","Highlight bloom","Mountain Morning inspired","Sharpen compensation"};
+    bool changed=false;
+    for(size_t i=0;i<ui_values.size();++i){
+        float v=ui_values[i]*0.01f;
+        if(ImGui::SliderFloat(labels[i],&v,mins[i]*0.01f,maxs[i]*0.01f,"%.2f")){
+            ui_values[i]=static_cast<int>(std::lround(v*100.0f));changed=true;
+        }
+    }
+    if(ImGui::Button("Neutral / stock")){ui_values=neutral;changed=true;}
+    ImGui::SameLine();if(ImGui::Button("Subtle enhanced preset")){ui_values=preset;changed=true;}
+    if(changed){pending=true;last_change=GetTickCount64();}
+    auto_apply(rt);
+    ImGui::Text("DLSS host: %s",ngx53==3?"query succeeded":ngx53==2?"exports found":ngx53==1?"no query API":"waiting");
+    if(ui_enabled&&ImGui::Button("Apply now"))apply_values();
+    ImGui::TextWrapped("%s",pending?"Updating after a short pause...":ui_status.c_str());
+    ImGui::Separator();
+    ImGui::Text("Native color: %llu matched / %llu replaced",(unsigned long long)color_seen.load(),(unsigned long long)color_hits.load());
+
+
+    ImGui::Text("PSO creation failures: %u",failures.load());
+    ImGui::Text("NGX calls: create %llu / evaluate %llu / release %llu",(unsigned long long)ngx57::nc.load(),(unsigned long long)ngx57::ne.load(),(unsigned long long)ngx57::nr.load());
+}
+}
+BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID){
+    if(reason==DLL_PROCESS_ATTACH){
+        if(!reshade::register_addon(mod))return FALSE;
+        wchar_t p[MAX_PATH];DWORD n=GetModuleFileNameW(mod,p,MAX_PATH);
+        if(n&&n<MAX_PATH){folder.assign(p,n);folder.resize(folder.find_last_of(L"\\/")+1);}
+        ini_path=folder+L"FC27-Enhanced.ini";
+        log_file=_wfopen((folder+L"FC27-Enhanced.log").c_str(),L"w");
+        log("FC27 Enhanced v0.58a Sunshine probe");
+        read_ini();
+        quality::armed.store(false); // observation only, ignore legacy setting
+        // Pin addon because NGX detours remain active until process exit.
+        HMODULE pinned=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&ngx57::tick),&pinned);
+        log("Experimental Quality armed",0,quality::armed.load());
+        diag=GetPrivateProfileIntW(L"Diagnostics",L"Mode",3,ini_path.c_str());
+        if(diag>3)diag=0;
+        log("Diagnostic mode (handle = mode)",0,diag);
+        using reshade::addon_event;
+        if(diag==1)reshade::register_event<addon_event::init_pipeline>(init_pipeline);
+        if(diag>=2){
+        reshade::register_event<addon_event::init_device>(init_device);
+        reshade::register_event<addon_event::destroy_device>(destroy_device);
+
+        reshade::register_event<addon_event::init_pipeline>(init_pipeline);
+        reshade::register_event<addon_event::destroy_pipeline>(destroy_pipeline);
+        }
+        if(diag==3&&remove_sharp.load())reshade::register_event<addon_event::create_pipeline>(suppress);
+        if(diag==3)reshade::register_event<addon_event::bind_pipeline>(bind);
+        if(diag==3){reshade::register_event<addon_event::dispatch>(dispatch52);reshade::register_event<addon_event::reset_command_list>(reset52);}
+        if(diag==3){
+            // Present runs even when the ReShade GUI is closed and no effect chain is active.
+            reshade::register_event<addon_event::reshade_present>(present55);
+            reshade::register_event<addon_event::reshade_begin_effects>([](effect_runtime*rt, command_list*, resource_view, resource_view){auto_apply(rt);});
+        }
+        reshade::register_overlay("FC27 Enhanced",overlay);
+    }else if(reason==DLL_PROCESS_DETACH){
+        reshade::unregister_overlay("FC27 Enhanced",overlay);
+        reshade::unregister_event<reshade::addon_event::reshade_present>(present55);
+        reshade::unregister_addon(mod);
+        if(log_file){std::fclose(log_file);log_file=nullptr;}
+    }
+    return TRUE;
 }

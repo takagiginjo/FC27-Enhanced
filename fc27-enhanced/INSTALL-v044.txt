@@ -1,0 +1,23 @@
+FC27 Enhanced v0.44 - first graphics candidate
+Install: shut the game down. Back up/remove earlier FC27-Enhanced.addon64 and
+earlier FC27-Enhanced-color.cso; do not load multiple FC27 Enhanced addons.
+Copy FC27-Enhanced.addon64 and the entire FC27-DXC directory next to the
+existing ReShade installation. Requires the full ReShade 6.8 addon API.
+Start the game and open the FC27 Enhanced panel in the ReShade overlay.
+Select Subtle enhanced preset, then tune the sliders. Sliders apply after a
+short pause, without restarting; an alternative DXIL PSO is compiled on demand.
+Neutral restores the genuine stock color pipeline. Enable enhancements is a
+master switch. Native sharpening removal is independent and opt-in; try both
+TAA and DLSS Quality. The matched/bypassed counters are lifetime bind counts.
+Log: FC27-Enhanced.log; settings: FC27-Enhanced.ini. Settings are auto-saved.
+Shader source is embedded; no ReShade .fx files and no manual compilation.
+Only the known native shader fingerprints are targeted. Unknown hashes are
+left unchanged. The verified color pass is the v0.41 location, but the v0.44
+runtime PSO switching and both sharpen variants still require in-game tests.
+CA/defocus are approximate spatial color corrections; filmic is a blend,
+not a replacement native tone mapper. No changes to TAA/DLSS, bloom, VMB.
+For safety, old variants survive GPU usage and are retired at device teardown.
+A 512-PSO per-device limit prevents unbounded growth during slider changes;
+if reached, restart FC27. Changes take effect on subsequent pipeline binds.
+Rollback: remove the addon and FC27-DXC directory, restore previous addon if
+desired. Do not replace game's or ReShade's own dxcompiler/dxil DLLs.
