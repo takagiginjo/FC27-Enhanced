@@ -28,6 +28,12 @@ extern "C" __declspec(dllexport) const char *NAME="FC27 Enhanced";
 extern "C" __declspec(dllexport) const char *DESCRIPTION="FC27 Enhanced v0.58a Sunshine probe";
 namespace {
 constexpr uint64_t color_hash=0xac319e858ba8b443ull;
+// Live-camera equivalent of color_hash: same two-pass 238x134/119x67 dispatch
+// shape, first seen dispatching the instant live play resumes after a replay.
+// Candidate found 2026-12-29 from a daylight-match capture; treat as an alias
+// of color_hash everywhere until/unless it proves to need separate handling.
+constexpr uint64_t color_hash_live=0xccb947cd009171ebull;
+static inline bool is_color(uint64_t h){return h==color_hash||h==color_hash_live;}
 constexpr uint64_t packed_hash=0x38fd345b1a45dff6ull;
 constexpr uint64_t rgb_hash=0x64d8470e58c0a529ull;
 constexpr size_t limit_per_device=512;
@@ -313,7 +319,7 @@ static thread_local SunBinding sun_binding;
 static std::atomic<uint64_t> sun_color{0},sun_replaced{0};
 static void sun_dispatch(command_list*c,uint32_t x,uint32_t y,uint32_t z){
  if(!sun_enabled.load(std::memory_order_relaxed)||internal||sun_cmd!=c||!sun_binding.hash)return;
- if(sun_binding.hash==color_hash){++sun_color;if(sun_binding.replaced)++sun_replaced;}
+ if(is_color(sun_binding.hash)){++sun_color;if(sun_binding.replaced)++sun_replaced;}
  if(z!=1||x<100||y<60)return;
  static thread_local std::unordered_set<uint64_t> seen;
  uint64_t key=sun_binding.hash^(uint64_t(x)<<32)^uint64_t(y)^(sun_binding.replaced?1ULL<<63:0);
@@ -351,11 +357,11 @@ static void init_pipeline(device*d,pipeline_layout layout,uint32_t count,const p
         uint64_t h=fingerprint(s.code,s.code_size);
         if(diag==3){std::lock_guard<std::mutex> lk(sun_mutex);sun_hashes[p.handle]=h;}
         if(diag==3&&(h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL))temporal[h==0x50d9c35dc75c882aULL?0:1]=p.handle;
-        if(h==color_hash||h==packed_hash||h==rgb_hash||h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL||h==0xeb7760bc74752baaULL)log("Target layout",h,layout.handle);
-        if((sub.type==pipeline_subobject_type::compute_shader&&h==color_hash)||
+        if(is_color(h)||h==packed_hash||h==rgb_hash||h==0x50d9c35dc75c882aULL||h==0x68ac43c82edb9cbcULL||h==0xeb7760bc74752baaULL)log("Target layout",h,layout.handle);
+        if((sub.type==pipeline_subobject_type::compute_shader&&is_color(h))||
             (sub.type==pipeline_subobject_type::pixel_shader&&(h==packed_hash||h==rgb_hash))){hash=h;slot=i;break;}
     }
-    if(hash!=color_hash)return;
+    if(!is_color(hash))return;
     log("Compute match before tracking",hash,p.handle);
     if(diag==1)return;
     std::unique_lock<std::shared_mutex> lk(state_mutex);
@@ -392,14 +398,14 @@ static void bind(command_list *cmd,pipeline_stage stages,pipeline p){
     std::shared_lock<std::shared_mutex> lk(state_mutex);
     auto it=matches.find(p.handle);if(it==matches.end()||!it->second.alt.handle)return;
     const auto &m=it->second;
-    if(m.hash!=color_hash&&!remove_sharp.load(std::memory_order_relaxed))return;
+    if(!is_color(m.hash)&&!remove_sharp.load(std::memory_order_relaxed))return;
     // 'all' deliberately avoids changing blend factor or primitive topology in ReShade's D3D12 implementation.
     if(cmd->get_device()!=m.dev||stages==pipeline_stage::all_graphics)return;
     Internal guard;
     if(!color_hits.load())log("First color bind begin",m.hash,m.alt.handle);
     reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native())->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(m.alt.handle));
     if(!color_hits.load())log("First color bind returned",m.hash,m.alt.handle);
-    if(m.hash==color_hash){++color_hits;sun_binding.replaced=true;}else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
+    if(is_color(m.hash)){++color_hits;sun_binding.replaced=true;}else if(m.hash==packed_hash)++packed_hits;else ++rgb_hits;
 }
 static void apply_values(){
     pending=false;
@@ -413,12 +419,12 @@ static void apply_values(){
     if(matches.empty()){ui_status="No scene pipeline yet; retry Apply after kickoff";return;}
     // Commit all new variants together, or keep the previous settings.
     std::unordered_map<device*,size_t> needs;
-    for(auto &it:matches)if(it.second.hash==color_hash&&!code.empty())++needs[it.second.dev];
+    for(auto &it:matches)if(is_color(it.second.hash)&&!code.empty())++needs[it.second.dev];
     for(auto &it:needs)if(devices[it.first].owned.size()+it.second>limit_per_device){
         ui_status="Safe PSO cache limit reached; restart game for further changes.";return;
     }
     std::vector<std::pair<Match*,pipeline>> next;
-    for(auto &it:matches)if(it.second.hash==color_hash){
+    for(auto &it:matches)if(is_color(it.second.hash)){
         auto p=make_color(it.second,code);
         if(!code.empty()&&!p.handle){ui_status="Native PSO creation failed; previous settings retained.";return;}
         next.emplace_back(&it.second,p);
