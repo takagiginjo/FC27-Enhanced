@@ -1,0 +1,28 @@
+name: FC27 Enhanced v0.58a
+on:
+  push:
+    branches: ['experiment/v0.58a']
+    paths:
+      - 'fc27-enhanced/**'
+      - '.github/workflows/fc27-v058a.yml'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch ReShade SDK
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git fc27-enhanced/deps/reshade
+          git -C fc27-enhanced/deps/reshade submodule update --init --depth 1 deps/imgui
+      - name: Fetch DXC headers
+        run: git clone --depth 1 https://github.com/microsoft/DirectXShaderCompiler.git fc27-enhanced/deps/dxc
+      - name: Configure
+        run: cmake -S fc27-enhanced -B build-v058a -A x64
+      - name: Compile
+        run: cmake --build build-v058a --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FC27-Enhanced-v0.58a
+          path: build-v058a/Release/*.addon64
+          if-no-files-found: error
